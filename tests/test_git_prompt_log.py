@@ -4482,23 +4482,28 @@ class TestCandidateSessionDiscoveryAndSafeRangeRecord(unittest.TestCase):
     def tearDown(self):
         self.tmp_dir.cleanup()
 
-    def test_session_list_sessions(self):
+    def test_list_sessions_command(self):
         script_path = str(bin_path)
-        for cmd in (["session", "list-sessions"], ["session", "ls"], ["session", "sessions"]):
-            res = subprocess.run(["python3", script_path, *cmd], cwd=self.repo_dir, env=self.env, capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("Candidate sessions for", res.stdout)
-            self.assertIn(self.session1, res.stdout)
-            self.assertIn(self.session2, res.stdout)
-            self.assertIn("First prompt in session 1", res.stdout)
-            self.assertIn("Feature prompt in session 2", res.stdout)
-            self.assertLess(res.stdout.index(self.session1), res.stdout.index(self.session2))
+        res = subprocess.run(["python3", script_path, "list-sessions"], cwd=self.repo_dir, env=self.env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Candidate sessions for", res.stdout)
+        self.assertIn(self.session1, res.stdout)
+        self.assertIn(self.session2, res.stdout)
+        self.assertIn("First prompt in session 1", res.stdout)
+        self.assertIn("Feature prompt in session 2", res.stdout)
+        self.assertLess(res.stdout.index(self.session1), res.stdout.index(self.session2))
 
-    def test_session_list_sessions_shows_active_marker(self):
+        # Ensure no backward compatibility fallback
+        for cmd in (["session", "list-sessions"], ["session", "ls"], ["session", "sessions"]):
+            legacy_res = subprocess.run(["python3", script_path, *cmd], cwd=self.repo_dir, env=self.env, capture_output=True, text=True)
+            self.assertNotEqual(legacy_res.returncode, 0)
+            self.assertIn("invalid choice", legacy_res.stderr)
+
+    def test_list_sessions_shows_active_marker(self):
         script_path = str(bin_path)
         env = self.env.copy()
         env["AGY_SESSION_ID"] = self.session1
-        res = subprocess.run(["python3", script_path, "session", "list-sessions"], cwd=self.repo_dir, env=env, capture_output=True, text=True)
+        res = subprocess.run(["python3", script_path, "list-sessions"], cwd=self.repo_dir, env=env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(f"{self.session1} [ACTIVE]", res.stdout)
         self.assertLess(res.stdout.index(self.session2), res.stdout.index(self.session1))

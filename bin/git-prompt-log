@@ -5001,27 +5001,30 @@ def _run_interactive_session(
     return 0
 
 
+def cmd_list_sessions(args: argparse.Namespace) -> int:
+    """Lists candidate agent sessions matching the repository or worktree."""
+    repo_root = get_repo_root()
+    candidates = REGISTRY.list_candidate_sessions(repo_root=repo_root)
+    if not candidates:
+        print(f"No candidate sessions found for {repo_root}.")
+        return 0
+    print(f"Candidate sessions for {repo_root}:")
+    for sess in candidates:
+        active_str = " [ACTIVE]" if sess["is_active"] else ""
+        marker = "*" if sess["is_active"] else " "
+        print(f"  {marker} {sess['session_id']}{active_str}")
+        print(f"      Harness: {sess['harness']} | Model: {sess['model']} | Prompts: {sess['prompt_count']}")
+        print(f"      Recorded: {sess['first_prompt_ts']} ({sess['match_scope']} match)")
+        if sess.get("first_prompt_text"):
+            print(f"      First prompt: \"{sess['first_prompt_text']}\"")
+    return 0
+
+
 def cmd_session(args: argparse.Namespace) -> int:
     """Inspects and manages prompt exclusions for a specific agent session."""
     repo_root = get_repo_root()
     action = getattr(args, "action", "list") or "list"
     session_id = getattr(args, "session", None)
-
-    if action in ("list-sessions", "sessions", "ls"):
-        candidates = REGISTRY.list_candidate_sessions(repo_root=repo_root)
-        if not candidates:
-            print(f"No candidate sessions found for {repo_root}.")
-            return 0
-        print(f"Candidate sessions for {repo_root}:")
-        for sess in candidates:
-            active_str = " [ACTIVE]" if sess["is_active"] else ""
-            marker = "*" if sess["is_active"] else " "
-            print(f"  {marker} {sess['session_id']}{active_str}")
-            print(f"      Harness: {sess['harness']} | Model: {sess['model']} | Prompts: {sess['prompt_count']}")
-            print(f"      Recorded: {sess['first_prompt_ts']} ({sess['match_scope']} match)")
-            if sess.get("first_prompt_text"):
-                print(f"      First prompt: \"{sess['first_prompt_text']}\"")
-        return 0
 
     t_path = None
     raw_data = None
@@ -5730,6 +5733,13 @@ def main():
     p_import.add_argument("--dry-run", action="store_true", help="Preview prompt note imports without modifying git notes")
     p_import.add_argument("--commit", "-c", help="Attach to a specific target commit instead of resolving from log")
 
+    # list-sessions
+    p_list_sessions = subparsers.add_parser(
+        "list-sessions",
+        help="List candidate agent sessions matching the current repository or worktree",
+        parents=[base_parser],
+    )
+
     # session
     p_session = subparsers.add_parser(
         "session", help="Inspect and manage prompt exclusions for a specific agent session", parents=[base_parser]
@@ -5738,8 +5748,8 @@ def main():
         "action",
         nargs="?",
         default="list",
-        choices=["list", "show", "drop", "exclude", "undrop", "restore", "clear", "list-sessions", "sessions", "ls", "interactive"],
-        help="Action: list (default), list-sessions (ls), drop, undrop, clear, interactive",
+        choices=["list", "show", "drop", "exclude", "undrop", "restore", "clear", "interactive"],
+        help="Action: list (default), drop, undrop, clear, interactive",
     )
     p_session.add_argument("target", nargs="?", help="Prompt 1-based index (e.g. 2) or regex pattern (e.g. 'Commit')")
     p_session.add_argument("-i", "--interactive", action="store_true", help="Interactively select prompts to exclude")
@@ -5756,7 +5766,7 @@ def main():
 
     KNOWN_COMMANDS = {
         "init", "install", "deinit", "uninstall", "record", "delete", "rm",
-        "remove", "harness", "session", "edit", "post-commit", "post-rewrite",
+        "remove", "harness", "session", "list-sessions", "edit", "post-commit", "post-rewrite",
         "show", "log", "export", "export-log", "import", "import-log", "timeline"
     }
 
@@ -5802,6 +5812,8 @@ def main():
         sys.exit(cmd_harness(args))
     elif args.command == "session":
         sys.exit(cmd_session(args))
+    elif args.command == "list-sessions":
+        sys.exit(cmd_list_sessions(args))
     elif args.command == "edit":
         sys.exit(cmd_edit(args))
     elif args.command == "post-commit":
