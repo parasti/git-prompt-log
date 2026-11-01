@@ -4554,6 +4554,199 @@ class TestCandidateSessionDiscoveryAndSafeRangeRecord(unittest.TestCase):
             reg_sids = [s["session_id"] for s in reg_sessions]
             self.assertLess(reg_sids.index(self.session1), reg_sids.index(self.session2))
 
+    def _create_mock_conversation_summaries_db(self, db_path: Path, rows: List[Dict[str, Any]]):
+        import sqlite3
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path))
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT '',
+                preview text NOT NULL DEFAULT '',
+                step_count integer NOT NULL DEFAULT 0,
+                last_modified_time datetime NOT NULL,
+                workspace_uris text NOT NULL,
+                status text NOT NULL DEFAULT '',
+                source text NOT NULL DEFAULT '',
+                project_id text NOT NULL DEFAULT '',
+                agent_name text NOT NULL DEFAULT '',
+                parent_conversation_id text NOT NULL DEFAULT ''
+            )
+        """)
+        for r in rows:
+            cur.execute("""
+                INSERT INTO conversation_summaries (
+                    conversation_id, title, workspace_uris, last_modified_time, parent_conversation_id
+                ) VALUES (?, ?, ?, ?, ?)
+            """, (
+                r.get("conversation_id", ""),
+                r.get("title", ""),
+                r.get("workspace_uris", "[]"),
+                r.get("last_modified_time", "2026-10-30 12:00:00.000000+00:00"),
+                r.get("parent_conversation_id", ""),
+            ))
+        conn.commit()
+        conn.close()
+
+    def test_antigravity_authoritative_index_discovery(self):
+        sid_main = "index-sess-main"
+        sid_other = "index-sess-other"
+        db_path = self.brain_dir.parent / "conversation_summaries.db"
+        self._create_mock_conversation_summaries_db(db_path, [
+            {
+                "conversation_id": sid_main,
+                "title": "Main Session",
+                "workspace_uris": json.dumps([self.repo_dir.as_uri()]),
+                "last_modified_time": "2026-10-30 14:00:00.000000+00:00",
+            },
+            {
+                "conversation_id": sid_other,
+                "title": "Other Session",
+                "workspace_uris": json.dumps(["file:///tmp/other_unrelated_repo"]),
+                "last_modified_time": "2026-10-30 15:00:00.000000+00:00",
+            },
+        ])
+
+        # Create transcripts on disk without any workspace paths mentioned
+        for sid, prompt in [(sid_main, "Implement feature in main"), (sid_other, "Do unrelated work")]:
+            t_dir = self.brain_dir / sid / ".system_generated" / "logs"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            (t_dir / "transcript.jsonl").write_text(json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-10-30T14:00:00Z",
+                "content": f"<USER_REQUEST>{prompt}</USER_REQUEST>",
+            }) + "\n", encoding="utf-8")
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            adapter = gpn.REGISTRY.get("antigravity")
+            orig_get_dbs = adapter._get_db_paths
+            adapter._get_db_paths = lambda repo_root=None: [db_path]
+            try:
+                sessions = adapter.list_candidate_sessions(repo_root=self.repo_dir)
+                sids = [s["session_id"] for s in sessions]
+                self.assertIn(sid_main, sids)
+                self.assertNotIn(sid_other, sids)
+
+                cand = next(s for s in sessions if s["session_id"] == sid_main)
+                self.assertEqual(cand["score"], 2)
+                self.assertEqual(cand["match_scope"], "exact worktree")
+            finally:
+                adapter._get_db_paths = orig_get_dbs
+
+    def test_antigravity_worktree_authoritative_discovery(self):
+        wt_dir = self.work_dir / "feature_wt"
+        subprocess.run(["git", "worktree", "add", "-b", "feature-wt", str(wt_dir)], cwd=self.repo_dir, check=True, capture_output=True)
+
+        sid_wt = "index-sess-wt"
+        sid_main = "index-sess-main-wt-test"
+        db_path = self.brain_dir.parent / "conversation_summaries.db"
+        self._create_mock_conversation_summaries_db(db_path, [
+            {
+                "conversation_id": sid_wt,
+                "title": "Worktree Session",
+                "workspace_uris": json.dumps([wt_dir.as_uri()]),
+                "last_modified_time": "2026-10-30 16:00:00.000000+00:00",
+            },
+            {
+                "conversation_id": sid_main,
+                "title": "Main Session",
+                "workspace_uris": json.dumps([self.repo_dir.as_uri()]),
+                "last_modified_time": "2026-10-30 15:00:00.000000+00:00",
+            },
+        ])
+
+        for sid, prompt in [(sid_wt, "Worktree task"), (sid_main, "Main task")]:
+            t_dir = self.brain_dir / sid / ".system_generated" / "logs"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            (t_dir / "transcript.jsonl").write_text(json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-10-30T15:00:00Z",
+                "content": f"<USER_REQUEST>{prompt}</USER_REQUEST>",
+            }) + "\n", encoding="utf-8")
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            adapter = gpn.REGISTRY.get("antigravity")
+            orig_get_dbs = adapter._get_db_paths
+            adapter._get_db_paths = lambda repo_root=None: [db_path]
+            try:
+                # In worktree: sid_wt is exact worktree (score 2), sid_main is repo (score 1)
+                wt_sessions = adapter.list_candidate_sessions(repo_root=wt_dir)
+                cand_wt = next(s for s in wt_sessions if s["session_id"] == sid_wt)
+                cand_main = next(s for s in wt_sessions if s["session_id"] == sid_main)
+                self.assertEqual(cand_wt["score"], 2)
+                self.assertEqual(cand_wt["match_scope"], "exact worktree")
+                self.assertEqual(cand_main["score"], 1)
+                self.assertEqual(cand_main["match_scope"], "repo")
+
+                # In main repo: sid_main is exact worktree (score 2), sid_wt is repo (score 1)
+                main_sessions = adapter.list_candidate_sessions(repo_root=self.repo_dir)
+                cand_main2 = next(s for s in main_sessions if s["session_id"] == sid_main)
+                cand_wt2 = next(s for s in main_sessions if s["session_id"] == sid_wt)
+                self.assertEqual(cand_main2["score"], 2)
+                self.assertEqual(cand_main2["match_scope"], "exact worktree")
+                self.assertEqual(cand_wt2["score"], 1)
+                self.assertEqual(cand_wt2["match_scope"], "repo")
+            finally:
+                adapter._get_db_paths = orig_get_dbs
+
+    def test_antigravity_active_session_in_other_repo_is_not_candidate(self):
+        sid_repo = "index-sess-current-repo"
+        sid_other_active = "index-sess-other-active"
+        db_path = self.brain_dir.parent / "conversation_summaries.db"
+        self._create_mock_conversation_summaries_db(db_path, [
+            {
+                "conversation_id": sid_repo,
+                "title": "Current Repo Session",
+                "workspace_uris": json.dumps([self.repo_dir.as_uri()]),
+                "last_modified_time": "2026-10-30 14:00:00.000000+00:00",
+            },
+            {
+                "conversation_id": sid_other_active,
+                "title": "Other Repo Active Session",
+                "workspace_uris": json.dumps(["file:///tmp/other_unrelated_repo"]),
+                "last_modified_time": "2026-10-30 15:00:00.000000+00:00",
+            },
+        ])
+
+        # Write transcript for sid_other_active that explicitly mentions self.repo_dir
+        # to ensure heuristic scraping does not falsely include it
+        for sid, prompt in [
+            (sid_repo, "Work in current repo"),
+            (sid_other_active, f"Investigate issue in {self.repo_dir}"),
+        ]:
+            t_dir = self.brain_dir / sid / ".system_generated" / "logs"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            (t_dir / "transcript.jsonl").write_text(json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-10-30T14:00:00Z",
+                "content": f"<USER_REQUEST>{prompt}</USER_REQUEST>",
+            }) + "\n", encoding="utf-8")
+
+        test_env = self.env.copy()
+        test_env["AGY_SESSION_ID"] = sid_other_active
+        with mock.patch.dict(os.environ, test_env, clear=True):
+            adapter = gpn.REGISTRY.get("antigravity")
+            orig_get_dbs = adapter._get_db_paths
+            adapter._get_db_paths = lambda repo_root=None: [db_path]
+            try:
+                # Active session in another workspace must NOT match current repository
+                self.assertFalse(adapter._session_matches_repo(sid_other_active, self.repo_dir))
+
+                # Active session in another workspace must NOT appear in candidate sessions
+                candidates = adapter.list_candidate_sessions(repo_root=self.repo_dir)
+                c_sids = [c["session_id"] for c in candidates]
+                self.assertIn(sid_repo, c_sids)
+                self.assertNotIn(sid_other_active, c_sids)
+            finally:
+                adapter._get_db_paths = orig_get_dbs
+
     def test_record_range_skips_unprompted_commit(self):
         script_path = str(bin_path)
         res = subprocess.run(

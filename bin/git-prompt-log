@@ -23,6 +23,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 try:
     import termios
@@ -933,7 +935,118 @@ class AntigravityAdapter(BaseIngestionAdapter):
             return "Antigravity VS Code"
         return "Antigravity CLI"
 
-    def _extract_session_paths(self, transcript_path: Path, max_lines: int = 50) -> Set[str]:
+    def _get_db_paths(self, repo_root: Optional[Path] = None) -> List[Path]:
+        """Returns existing conversation_summaries.db paths in priority order."""
+        dbs: List[Path] = []
+        seen: Set[Path] = set()
+
+        candidates: List[Path] = []
+        if os.environ.get("ANTIGRAVITY_DATA_DIR"):
+            candidates.append(Path(os.environ["ANTIGRAVITY_DATA_DIR"]))
+        if os.environ.get("GEMINI_CLI_HOME"):
+            candidates.append(Path(os.environ["GEMINI_CLI_HOME"]))
+
+        brain_dirs = get_brain_dirs()
+        for b in brain_dirs:
+            candidates.append(b.parent)
+            candidates.append(b)
+
+        home_gemini = Path(os.path.expanduser("~/.gemini"))
+        home_config = Path(os.path.expanduser("~/.config"))
+        has_standard_brain = False
+        for b in brain_dirs:
+            try:
+                if b.is_relative_to(home_gemini) or b.is_relative_to(home_config):
+                    has_standard_brain = True
+                    break
+            except AttributeError:
+                if str(home_gemini) in str(b) or str(home_config) in str(b):
+                    has_standard_brain = True
+                    break
+
+        if has_standard_brain and not os.environ.get("ANTIGRAVITY_DATA_DIR") and not os.environ.get("GEMINI_CLI_HOME"):
+            candidates.extend([
+                Path(os.path.expanduser("~/.gemini/antigravity-cli")),
+                Path(os.path.expanduser("~/.config/antigravity-cli")),
+                Path(os.path.expanduser("~/.gemini/antigravity")),
+                Path(os.path.expanduser("~/.config/antigravity")),
+            ])
+
+        for c in candidates:
+            db = c / "conversation_summaries.db"
+            if db.exists() and db.is_file():
+                try:
+                    res = db.resolve()
+                    if res not in seen:
+                        dbs.append(res)
+                        seen.add(res)
+                except Exception:
+                    pass
+        return dbs
+
+    def _get_repo_worktree_paths(self, repo_root: Optional[Path]) -> Set[Path]:
+        """Resolved working-tree paths for the repo: every `git worktree list` entry plus repo root."""
+        paths: Set[Path] = set()
+        if not repo_root:
+            return paths
+        try:
+            paths.add(repo_root)
+            paths.add(repo_root.resolve())
+        except Exception:
+            pass
+        code, out, _ = run_git(["worktree", "list", "--porcelain"], repo_root=repo_root)
+        if code == 0 and out:
+            for line in out.splitlines():
+                if line.startswith("worktree "):
+                    try:
+                        p = Path(line[len("worktree "):].strip())
+                        paths.add(p)
+                        paths.add(p.resolve())
+                    except Exception:
+                        continue
+        return paths
+
+    def _parse_workspace_uris(self, raw_uris: Optional[str]) -> List[Path]:
+        if not raw_uris:
+            return []
+        try:
+            data = json.loads(raw_uris)
+            if not isinstance(data, list):
+                return []
+            paths: List[Path] = []
+            for u in data:
+                if not isinstance(u, str):
+                    continue
+                parsed = urlparse(u)
+                if parsed.scheme == "file":
+                    p_str = unquote(parsed.path)
+                    if len(p_str) >= 3 and p_str[0] == "/" and p_str[2] == ":":
+                        p_str = p_str[1:]
+                    paths.append(Path(url2pathname(p_str)).resolve())
+                elif u.startswith("/") or (len(u) > 2 and u[1] == ":"):
+                    paths.append(Path(u).resolve())
+            return paths
+        except Exception:
+            return []
+
+    def _match_workspace_paths(
+        self,
+        ws_paths: List[Path],
+        target_canon: Path,
+        worktree_paths: Set[Path],
+    ) -> Tuple[int, str]:
+        best_score = 0
+        match_scope = ""
+        for wp in ws_paths:
+            if wp == target_canon or target_canon in wp.parents:
+                return 2, "exact worktree"
+            if wp in worktree_paths:
+                if best_score < 1:
+                    best_score = 1
+                    match_scope = "repo"
+        return best_score, match_scope
+
+    def _extract_session_paths(self, transcript_path: Path, max_lines: int = 150) -> Set[str]:
         """
         Extracts candidate repository / workspace paths from a session transcript.
         Crucially avoids reading tool outputs (GENERIC / TOOL_RESULT) to avoid false
@@ -981,6 +1094,10 @@ class AntigravityAdapter(BaseIngestionAdapter):
 
                     # 2. Model planner responses: pre-flight check Workspace & tool call arguments
                     elif stype == "PLANNER_RESPONSE":
+                        for m in re.finditer(r"(?:Workspace|Active Directory|Worktree|PWD):\s*([^\n\r/]*)(/[^\s\n\r\"'`*<>]+)", content):
+                            paths.add(m.group(2).rstrip(".,:;)"))
+                        for m in re.finditer(r"(?:Workspace|Active Directory|Worktree|PWD):\s*([^\n\r\\:]*)([a-zA-Z]:\\[^\s\n\r\"'`*<>]+)", content):
+                            paths.add(m.group(2).rstrip(".,:;)"))
                         m = re.search(r"Workspace:\s*([^\n\r]+)", content)
                         if m:
                             ws = m.group(1).strip().strip("`* ")
@@ -989,12 +1106,18 @@ class AntigravityAdapter(BaseIngestionAdapter):
 
                         for tc in step.get("tool_calls", []):
                             args = tc.get("args", {})
-                            for k in ("Cwd", "AbsolutePath", "TargetFile", "SearchDirectory", "SearchPath", "DirectoryPath"):
+                            for k in ("Path", "path", "FilePath", "file_path", "Cwd", "cwd", "AbsolutePath", "TargetFile", "SearchDirectory", "SearchPath", "DirectoryPath"):
                                 v = args.get(k)
                                 if v and isinstance(v, str):
                                     clean_v = v.strip("\"' ")
                                     if clean_v.startswith("/") or clean_v.startswith("\\") or (len(clean_v) > 2 and clean_v[1] == ":"):
                                         paths.add(clean_v)
+                            cmd = args.get("CommandLine")
+                            if cmd and isinstance(cmd, str):
+                                for m in re.finditer(r"\bcd\s+([^\s;&]+)", cmd):
+                                    cd_path = m.group(1).strip("\"' ")
+                                    if cd_path.startswith("/") or cd_path.startswith("\\") or (len(cd_path) > 2 and cd_path[1] == ":"):
+                                        paths.add(cd_path)
 
                     # Note: GENERIC / TOOL_RESULT steps are intentionally ignored to prevent
                     # file contents (e.g. env.txt) or command outputs from polluting paths.
@@ -1084,6 +1207,33 @@ class AntigravityAdapter(BaseIngestionAdapter):
 
     def _session_matches_repo(self, session_id_or_path: Union[str, Path], repo_root: Path) -> bool:
         """Determines whether a session transcript matches repo_root."""
+        # 1. Authoritative check via conversation_summaries.db if session_id string is provided
+        db_paths = self._get_db_paths(repo_root=repo_root)
+        if isinstance(session_id_or_path, str) and db_paths:
+            sid, _ = self.resolve_subagent_to_root(session_id_or_path)
+            target_canon = repo_root.resolve()
+            worktree_paths = self._get_repo_worktree_paths(repo_root)
+            for db_path in db_paths:
+                try:
+                    uri = db_path.resolve().as_uri() + "?mode=ro"
+                    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+                    conn.row_factory = sqlite3.Row
+                    cur = conn.cursor()
+                    cur.execute(
+                        "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                        (sid or session_id_or_path,),
+                    )
+                    row = cur.fetchone()
+                    conn.close()
+                    if row:
+                        ws_paths = self._parse_workspace_uris(row["workspace_uris"])
+                        score, _ = self._match_workspace_paths(ws_paths, target_canon, worktree_paths)
+                        return score > 0
+                except Exception:
+                    pass
+            # If authoritative index exists and session was queried, do not fall back to heuristics
+            return False
+
         t_path: Optional[Path] = None
         if isinstance(session_id_or_path, Path):
             t_path = session_id_or_path
@@ -1184,6 +1334,51 @@ class AntigravityAdapter(BaseIngestionAdapter):
         for the best matching session ranked by (score, mtime) descending.
         """
         now_ts = datetime.datetime.now().timestamp()
+        target_canon = repo_root.resolve()
+        worktree_paths = self._get_repo_worktree_paths(repo_root)
+
+        db_paths = self._get_db_paths(repo_root=repo_root)
+        if db_paths:
+            db_candidates: List[Tuple[int, float, str, Path]] = []
+            for db_path in db_paths:
+                try:
+                    uri = db_path.resolve().as_uri() + "?mode=ro"
+                    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+                    conn.row_factory = sqlite3.Row
+                    cur = conn.cursor()
+                    cur.execute("""
+                        SELECT conversation_id, workspace_uris, last_modified_time
+                        FROM conversation_summaries
+                        WHERE parent_conversation_id = '' OR parent_conversation_id IS NULL
+                        ORDER BY last_modified_time DESC
+                    """)
+                    for row in cur.fetchall():
+                        sid = row["conversation_id"]
+                        try:
+                            dt = datetime.datetime.fromisoformat(row["last_modified_time"])
+                            lmt = dt.timestamp()
+                        except Exception:
+                            lmt = 0.0
+                        if max_age_seconds is not None and (now_ts - lmt) > max_age_seconds:
+                            continue
+                        ws_paths = self._parse_workspace_uris(row["workspace_uris"])
+                        score, _ = self._match_workspace_paths(ws_paths, target_canon, worktree_paths)
+                        if score <= 0:
+                            continue
+                        s_dir = find_session_dir(sid)
+                        if not s_dir:
+                            continue
+                        t_path = s_dir / ".system_generated" / "logs" / "transcript.jsonl"
+                        if t_path.exists():
+                            db_candidates.append((score, lmt, sid, t_path))
+                    conn.close()
+                except Exception:
+                    pass
+            if db_candidates:
+                db_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                return db_candidates[0][2], db_candidates[0][3]
+            return None
+
         candidates: List[Tuple[int, float, str, Path]] = []
 
         for brain in get_brain_dirs():
@@ -1248,6 +1443,119 @@ class AntigravityAdapter(BaseIngestionAdapter):
 
         subagent_ids = self._get_all_subagent_ids()
 
+        target_canon = repo.resolve() if repo else None
+        worktree_paths = self._get_repo_worktree_paths(repo) if repo else set()
+
+        db_paths = self._get_db_paths(repo_root=repo)
+
+        # 1. Authoritative discovery from conversation_summaries.db
+        if db_paths:
+            matching_rows: List[Tuple[sqlite3.Row, bool, int, str]] = []
+            for db_path in db_paths:
+                try:
+                    uri = db_path.resolve().as_uri() + "?mode=ro"
+                    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+                    conn.row_factory = sqlite3.Row
+                    cur = conn.cursor()
+                    cur.execute("""
+                        SELECT conversation_id, title, workspace_uris, last_modified_time, parent_conversation_id
+                        FROM conversation_summaries
+                        WHERE parent_conversation_id = '' OR parent_conversation_id IS NULL
+                        ORDER BY last_modified_time DESC
+                    """)
+                    for row in cur.fetchall():
+                        sid = row["conversation_id"]
+                        if sid in seen_sids or sid in subagent_ids:
+                            continue
+                        ws_paths = self._parse_workspace_uris(row["workspace_uris"])
+                        if repo and target_canon:
+                            idx_score, idx_scope = self._match_workspace_paths(ws_paths, target_canon, worktree_paths)
+                        else:
+                            idx_score, idx_scope = 1, "repo"
+
+                        if idx_score <= 0:
+                            continue
+
+                        is_active = (sid == active_env_sid or (active_root_sid is not None and sid == active_root_sid))
+                        matching_rows.append((row, is_active, idx_score, idx_scope))
+                        seen_sids.add(sid)
+                    conn.close()
+                except Exception:
+                    pass
+
+            # Prioritize: active sessions first, then score (exact worktree over repo), then newest last_modified_time
+            matching_rows.sort(key=lambda x: (1 if x[1] else 0, x[2], x[0]["last_modified_time"] or ""), reverse=True)
+
+            # Resolve transcripts and extract metadata only for qualified candidates
+            for row, is_active, idx_score, idx_scope in matching_rows:
+                if limit is not None and len(candidates) >= limit:
+                    break
+                sid = row["conversation_id"]
+                t_path = None
+                s_dir = find_session_dir(sid)
+                if s_dir:
+                    cand = s_dir / ".system_generated" / "logs" / "transcript.jsonl"
+                    if cand.exists():
+                        t_path = cand
+                if not t_path:
+                    for b in get_brain_dirs():
+                        cand = b / sid / ".system_generated" / "logs" / "transcript.jsonl"
+                        if cand.exists():
+                            t_path = cand
+                            break
+                if not t_path or not t_path.exists():
+                    continue
+
+                try:
+                    mtime = t_path.stat().st_mtime
+                except Exception:
+                    try:
+                        mtime = datetime.datetime.fromisoformat(row["last_modified_time"]).timestamp()
+                    except Exception:
+                        mtime = 0.0
+
+                try:
+                    parsed = self.parse_transcript(t_path, apply_session_excludes=False, repo_root=repo)
+                    if not parsed:
+                        continue
+                    prompts = parsed.get("prompts", [])
+                    if not prompts:
+                        continue
+
+                    harness, model = self.get_agent_identity(parsed.get("detected_model"))
+                    first_p = prompts[0]
+                    last_p = prompts[-1]
+                    raw_lines = [l.strip() for l in first_p.text.splitlines() if l.strip()]
+                    first_line = raw_lines[0] if raw_lines else ""
+                    for l in raw_lines:
+                        if not l.lower().startswith("workspace:") and not l.lower().startswith("work in directory:"):
+                            first_line = l
+                            break
+                    if len(first_line) > 80:
+                        first_line = first_line[:77] + "..."
+
+                    candidates.append({
+                        "session_id": sid,
+                        "harness": harness,
+                        "model": model,
+                        "prompt_count": len(prompts),
+                        "first_prompt_text": first_line,
+                        "first_prompt_ts": first_p.timestamp,
+                        "latest_prompt_ts": last_p.timestamp,
+                        "match_scope": idx_scope,
+                        "score": idx_score,
+                        "is_active": is_active,
+                        "mtime": mtime,
+                        "transcript_path": t_path,
+                    })
+                except Exception:
+                    continue
+
+            # Return sorted ascending by (active, score, mtime) so active/best sessions are at bottom/highest
+            candidates.sort(key=lambda x: (1 if x["is_active"] else 0, x["score"], x["mtime"]))
+            return candidates
+
+        # 2. Disk scan fallback only if no conversation_summaries.db index exists
         file_list: List[Tuple[float, str, Path, bool]] = []
         for brain in get_brain_dirs():
             if not brain.exists():
@@ -1270,10 +1578,35 @@ class AntigravityAdapter(BaseIngestionAdapter):
                 except Exception:
                     continue
 
+        # Ensure active session is present in file_list if active in environment
+        if (active_env_sid or active_root_sid):
+            act_sid = active_root_sid or active_env_sid
+            if act_sid and act_sid not in seen_sids and act_sid not in subagent_ids:
+                s_dir = find_session_dir(act_sid)
+                t_path = (s_dir / ".system_generated" / "logs" / "transcript.jsonl") if s_dir else None
+                if not t_path or not t_path.exists():
+                    for b in get_brain_dirs():
+                        cand = b / act_sid / ".system_generated" / "logs" / "transcript.jsonl"
+                        if cand.exists():
+                            t_path = cand
+                            break
+                if t_path and t_path.exists():
+                    try:
+                        mtime = t_path.stat().st_mtime
+                        file_list.append((mtime, act_sid, t_path, True))
+                        seen_sids.add(act_sid)
+                    except Exception:
+                        pass
+
         # Sort newest first, with active session prioritized
         file_list.sort(key=lambda x: (1 if x[3] else 0, x[0]), reverse=True)
 
-        for mtime, sid, t_path, is_active in file_list:
+        for item in file_list:
+            mtime = item[0]
+            sid = item[1]
+            t_path = item[2]
+            is_active = item[3]
+
             if limit is not None and len(candidates) >= limit:
                 if not (active_env_sid or active_root_sid) or any(c["is_active"] for c in candidates):
                     break
@@ -1281,6 +1614,7 @@ class AntigravityAdapter(BaseIngestionAdapter):
             try:
                 paths = self._extract_session_paths(t_path)
                 score = self._session_match_score(paths, repo) if repo else 1
+
                 if score <= 0 and not is_active:
                     continue
 
