@@ -229,6 +229,11 @@ git prompt-log session --session <session-id>
 git prompt-log session --commits
 git prompt-log session --commits main..HEAD
 
+# Interactively tick off prompts to exclude (arrow keys to move, Space to toggle, Enter to save)
+git prompt-log session -i
+# or:
+git prompt-log session drop -i
+
 # Mark a specific prompt turn (e.g. #2) as excluded from this session
 git prompt-log session drop 2
 

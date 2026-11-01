@@ -12,7 +12,9 @@ import datetime
 import json
 import os
 import re
+import select
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +23,13 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
+
+try:
+    import termios
+    import tty
+    HAVE_TERMIOS = True
+except ImportError:
+    HAVE_TERMIOS = False
 
 
 DEFAULT_NOTES_REF = "refs/notes/commits"
@@ -4715,6 +4724,283 @@ def _update_session_commits_notes(
         print(f"Updated prompt notes on {len(updated)} commits ({', '.join(c[:8] for c in updated)}).")
 
 
+def _read_tty_key(fd: int) -> str:
+    """Reads a single key or ANSI escape sequence from a raw-mode file descriptor."""
+    ch = os.read(fd, 1)
+    if ch == b"\x1b":
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if not r:
+            return "ESC"
+        seq = ch + os.read(fd, 1)
+        if seq in (b"\x1b[", b"\x1bO"):
+            r2, _, _ = select.select([fd], [], [], 0.05)
+            if r2:
+                seq += os.read(fd, 1)
+                if len(seq) == 3 and seq[2:3] in b"123456":
+                    r3, _, _ = select.select([fd], [], [], 0.05)
+                    if r3:
+                        seq += os.read(fd, 1)
+        if seq in (b"\x1b[A", b"\x1bOA"):
+            return "UP"
+        elif seq in (b"\x1b[B", b"\x1bOB"):
+            return "DOWN"
+        elif seq in (b"\x1b[C", b"\x1bOC"):
+            return "RIGHT"
+        elif seq in (b"\x1b[D", b"\x1bOD"):
+            return "LEFT"
+        elif seq in (b"\x1b[5~", b"\x1b[V"):
+            return "PAGE_UP"
+        elif seq in (b"\x1b[6~", b"\x1b[U"):
+            return "PAGE_DOWN"
+        elif seq in (b"\x1b[H", b"\x1b[1~"):
+            return "HOME"
+        elif seq in (b"\x1b[F", b"\x1b[4~"):
+            return "END"
+        elif seq == b"\x1b":
+            return "ESC"
+        return "UNKNOWN"
+    elif ch in (b"\n", b"\r"):
+        return "ENTER"
+    elif ch == b" ":
+        return "SPACE"
+    elif ch == b"\x03":
+        return "CTRL_C"
+    elif ch == b"\x04":
+        return "CTRL_D"
+    else:
+        try:
+            return ch.decode("utf-8", errors="ignore")
+        except Exception:
+            return ""
+
+
+def _run_interactive_session(
+    session_id: str,
+    all_prompts: List[PromptEntry],
+    session_excludes: Dict[str, Any],
+    args: argparse.Namespace,
+    repo_root: Optional[Path] = None,
+) -> int:
+    """Interactively select session prompts to exclude using an inline checklist widget."""
+    pat_list = session_excludes.get("patterns", [])
+    ts_list = set(session_excludes.get("timestamps", []))
+    idx_set = set(session_excludes.get("indices", []))
+    configured_excludes = get_configured_exclude_patterns(repo_root=repo_root)
+    configured_redacts = get_configured_redact_rules(repo_root=repo_root)
+
+    # Initial exclusion state per prompt
+    excluded = [
+        bool(
+            (i + 1) in idx_set
+            or p.timestamp in ts_list
+            or any(_safe_search(pat, p.text) for pat in pat_list)
+            or any(_safe_search(pat, p.text) for pat in configured_excludes)
+        )
+        for i, p in enumerate(all_prompts)
+    ]
+    initial_excluded = list(excluded)
+
+    is_tty = HAVE_TERMIOS and sys.stdin.isatty() and sys.stdout.isatty()
+    cancelled = False
+
+    if is_tty:
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        cursor = 0
+        scroll_top = 0
+        prev_lines_count = 0
+
+        try:
+            tty.setcbreak(fd)
+            sys.stdout.write("\033[?25l")  # Hide cursor
+            sys.stdout.flush()
+
+            while True:
+                term_cols, term_rows = shutil.get_terminal_size((80, 24))
+                max_visible = max(3, min(len(all_prompts), term_rows - 5))
+
+                if cursor < scroll_top:
+                    scroll_top = cursor
+                elif cursor >= scroll_top + max_visible:
+                    scroll_top = cursor - max_visible + 1
+
+                visible_slice = range(scroll_top, min(len(all_prompts), scroll_top + max_visible))
+
+                lines = []
+                header = (
+                    f"\033[1mSession {session_id[:8]}\033[0m: "
+                    f"Select prompts to exclude "
+                    f"\033[2m(Space: toggle, Enter: save, q: abort)\033[0m"
+                )
+                lines.append(header)
+
+                if scroll_top > 0:
+                    lines.append(f"\033[2m  ▲ ({scroll_top} more above)\033[0m")
+
+                for i in visible_slice:
+                    p = all_prompts[i]
+                    is_cur = (i == cursor)
+                    is_ex = excluded[i]
+
+                    ptr = "\033[36m❯\033[0m " if is_cur else "  "
+                    chk = "\033[31m[x]\033[0m" if is_ex else "\033[32m[ ]\033[0m"
+                    status_tag = " \033[31m[EXCLUDED]\033[0m" if is_ex else ""
+
+                    disp_text = apply_redactions(p.text, rules=configured_redacts, repo_root=repo_root)
+                    first_line = disp_text.splitlines()[0] if disp_text else ""
+                    prefix_len = 35 + len(str(i + 1)) + (11 if is_ex else 0)
+                    available = max(10, term_cols - prefix_len)
+                    if len(first_line) > available:
+                        first_line = first_line[: available - 3] + "..."
+
+                    if is_cur:
+                        row = f"{ptr}{chk} \033[1m[{i + 1}]\033[0m {p.timestamp}: {first_line}{status_tag}"
+                    else:
+                        row = f"{ptr}{chk} [{i + 1}] {p.timestamp}: {first_line}{status_tag}"
+                    lines.append(row)
+
+                if scroll_top + max_visible < len(all_prompts):
+                    remaining = len(all_prompts) - (scroll_top + max_visible)
+                    lines.append(f"\033[2m  ▼ ({remaining} more below)\033[0m")
+
+                # Redraw inline
+                if prev_lines_count > 0:
+                    sys.stdout.write(f"\033[{prev_lines_count}A")
+                for line in lines:
+                    sys.stdout.write(f"\r\033[2K{line}\n")
+                sys.stdout.flush()
+                prev_lines_count = len(lines)
+
+                key = _read_tty_key(fd)
+                if key in ("UP", "k"):
+                    cursor = max(0, cursor - 1)
+                elif key in ("DOWN", "j"):
+                    cursor = min(len(all_prompts) - 1, cursor + 1)
+                elif key in ("PAGE_UP", "HOME"):
+                    cursor = max(0, cursor - max_visible) if key == "PAGE_UP" else 0
+                elif key in ("PAGE_DOWN", "END"):
+                    cursor = min(len(all_prompts) - 1, cursor + max_visible) if key == "PAGE_DOWN" else (len(all_prompts) - 1)
+                elif key in ("SPACE", "x"):
+                    excluded[cursor] = not excluded[cursor]
+                elif key in ("a", "A"):
+                    all_ex = all(excluded)
+                    excluded = [not all_ex for _ in excluded]
+                elif key == "ENTER":
+                    break
+                elif key in ("q", "Q", "ESC", "CTRL_C", "CTRL_D"):
+                    cancelled = True
+                    break
+        finally:
+            sys.stdout.write("\033[?25h")  # Restore cursor
+            sys.stdout.flush()
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            except Exception:
+                pass
+
+        # Erase inline widget to leave shell scrollback clean
+        if prev_lines_count > 0:
+            sys.stdout.write(f"\033[{prev_lines_count}A")
+            for _ in range(prev_lines_count):
+                sys.stdout.write("\r\033[2K\033[1B")
+            sys.stdout.write(f"\033[{prev_lines_count}A\r\033[2K")
+            sys.stdout.flush()
+
+    else:
+        # Fallback for non-interactive / non-TTY pipes or test environments
+        print(f"Session {session_id[:8]} ({len(all_prompts)} prompts):")
+        for i, p in enumerate(all_prompts):
+            is_ex = excluded[i]
+            chk = "[x]" if is_ex else "[ ]"
+            status_tag = " [EXCLUDED]" if is_ex else ""
+            disp_text = apply_redactions(p.text, rules=configured_redacts, repo_root=repo_root)
+            first_line = disp_text.splitlines()[0] if disp_text else ""
+            print(f"  [{i + 1}] {chk} {p.timestamp}: {first_line}{status_tag}")
+
+        sys.stdout.write("Toggle prompt(s) (e.g. 1 3), Enter to apply, or 'q' to abort: ")
+        sys.stdout.flush()
+        try:
+            line = sys.stdin.readline()
+        except (KeyboardInterrupt, EOFError):
+            line = "q"
+
+        if not line or line.strip() in ("q", "Q"):
+            cancelled = True
+        else:
+            parts = line.strip().split()
+            for part in parts:
+                if part.isdigit():
+                    idx = int(part)
+                    if 1 <= idx <= len(all_prompts):
+                        excluded[idx - 1] = not excluded[idx - 1]
+
+    if cancelled:
+        print(f"Aborted prompt exclusion for session {session_id[:8]} (no changes made).")
+        return 0
+
+    if excluded == initial_excluded:
+        print("No changes to session exclusions.")
+        return 0
+
+    # Apply changes to session_excludes
+    excludes_modified = False
+    ts_list_mod = session_excludes.setdefault("timestamps", [])
+    idx_list_mod = session_excludes.setdefault("indices", [])
+    pats_mod = session_excludes.get("patterns", [])
+
+    added_excludes = 0
+    removed_excludes = 0
+
+    for i, p in enumerate(all_prompts):
+        was_ex = initial_excluded[i]
+        now_ex = excluded[i]
+        if not was_ex and now_ex:
+            # Newly excluded
+            if p.timestamp not in ts_list_mod:
+                ts_list_mod.append(p.timestamp)
+                excludes_modified = True
+                added_excludes += 1
+        elif was_ex and not now_ex:
+            # Restored
+            if p.timestamp in ts_list_mod:
+                ts_list_mod.remove(p.timestamp)
+                excludes_modified = True
+            if (i + 1) in idx_list_mod:
+                idx_list_mod.remove(i + 1)
+                excludes_modified = True
+            matching_pats = [pat for pat in pats_mod if _safe_search(pat, p.text)]
+            for pat in matching_pats:
+                pats_mod.remove(pat)
+                excludes_modified = True
+                for other_i, other_p in enumerate(all_prompts):
+                    if other_i != i and excluded[other_i] and _safe_search(pat, other_p.text):
+                        if other_p.timestamp not in ts_list_mod:
+                            ts_list_mod.append(other_p.timestamp)
+            removed_excludes += 1
+
+    if excludes_modified:
+        save_session_excludes(session_id, session_excludes, repo_root=repo_root)
+
+    summary_parts = []
+    if added_excludes > 0:
+        summary_parts.append(f"excluded {added_excludes} prompt{'s' if added_excludes != 1 else ''}")
+    if removed_excludes > 0:
+        summary_parts.append(f"restored {removed_excludes} prompt{'s' if removed_excludes != 1 else ''}")
+    summary_str = " and ".join(summary_parts) if summary_parts else "updated exclusions"
+    print(f"Session {session_id[:8]}: {summary_str}.")
+
+    if not getattr(args, "no_update", False):
+        target_commits = _get_target_commits_for_session_update(
+            session_id=session_id,
+            explicit_commit=getattr(args, "commit", None),
+            ref=args.ref,
+            repo_root=repo_root,
+        )
+        _update_session_commits_notes(session_id, target_commits, ref=args.ref, repo_root=repo_root)
+
+    return 0
+
+
 def cmd_session(args: argparse.Namespace) -> int:
     """Inspects and manages prompt exclusions for a specific agent session."""
     repo_root = get_repo_root()
@@ -4839,6 +5125,20 @@ def cmd_session(args: argparse.Namespace) -> int:
     pat_list = session_excludes.get("patterns", [])
     ts_list = session_excludes.get("timestamps", [])
     idx_set = set(session_excludes.get("indices", []))
+
+    is_interactive = (
+        getattr(args, "interactive", False)
+        or action in ("interactive", "ui")
+        or (action in ("drop", "exclude") and getattr(args, "target", None) is None and sys.stdin.isatty() and sys.stdout.isatty())
+    )
+    if is_interactive:
+        return _run_interactive_session(
+            session_id=session_id,
+            all_prompts=all_prompts,
+            session_excludes=session_excludes,
+            args=args,
+            repo_root=repo_root,
+        )
 
     if action in ("list", "show"):
         commits_arg = getattr(args, "commits", None)
@@ -5438,10 +5738,11 @@ def main():
         "action",
         nargs="?",
         default="list",
-        choices=["list", "show", "drop", "exclude", "undrop", "restore", "clear", "list-sessions", "sessions", "ls"],
-        help="Action: list (default), list-sessions (ls), drop, undrop, clear",
+        choices=["list", "show", "drop", "exclude", "undrop", "restore", "clear", "list-sessions", "sessions", "ls", "interactive"],
+        help="Action: list (default), list-sessions (ls), drop, undrop, clear, interactive",
     )
     p_session.add_argument("target", nargs="?", help="Prompt 1-based index (e.g. 2) or regex pattern (e.g. 'Commit')")
+    p_session.add_argument("-i", "--interactive", action="store_true", help="Interactively select prompts to exclude")
     p_session.add_argument("--session", "-s", help="Target session conversation UUID (default: active session)")
     p_session.add_argument("--commit", "-c", default=None, help="Commit or range to update note on (default: all commits in session trail)")
     p_session.add_argument("--no-update", action="store_true", help="Do not automatically re-record note on commit")

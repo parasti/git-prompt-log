@@ -273,6 +273,7 @@ When asked how to inspect, exclude, or retract specific prompts:
   * `git prompt-log session list-sessions` (or `git prompt-log session ls`): List all candidate agent sessions matching the current repository or worktree.
   * `git prompt-log session`: List all prompts in the active session with 1-based index numbers.
   * `git prompt-log session --session <uuid>`: Target a specific session explicitly.
+  * `git prompt-log session -i` (or `git prompt-log session drop -i`): Interactive mode to tick off prompts to exclude with a visual checklist (Space to toggle, Enter to save, q to abort).
   * `git prompt-log session --commits [range]`: Interleave session prompts and branch commits into a unified chronological timeline to inspect note status and steering flow.
   * `git prompt-log session drop <index_or_pattern>`: Mark prompt #N or matching pattern as excluded for this session (automatically updates prompt notes across all commits in the session trail; or a specific commit with `-c`).
   * `git prompt-log session undrop <index_or_pattern>`: Restore a previously excluded prompt.

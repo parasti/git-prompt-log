@@ -2034,6 +2034,95 @@ class TestWorkflowAndAttributionLifecycle(unittest.TestCase):
             else:
                 os.environ.pop("ANTIGRAVITY_DATA_DIR", None)
 
+    def test_session_interactive_toggle_and_save(self):
+        # 1. Author commit with 3 prompts
+        self._append_prompt("Initial architecture plan", "2026-09-04T12:00:00Z")
+        self._append_prompt("Accidental query about unrelated project", "2026-09-04T12:05:00Z")
+        self._append_prompt("Implement data layer", "2026-09-04T12:10:00Z")
+        sha = self._commit("data.txt", "data", "feat: Data layer")
+
+        raw_before = gpn.get_note_content(sha, repo_root=self.repo_dir)
+        notes_before = gpn.parse_notes(raw_before)
+        self.assertEqual(len(notes_before[0].prompts), 3)
+
+        # 2. Run session -i with simulated input toggling prompt #2
+        cmd = [
+            "python3",
+            str(Path(gpn.__file__).resolve()),
+            "session",
+            "-i",
+        ]
+        res = subprocess.run(
+            cmd,
+            cwd=self.repo_dir,
+            input="2\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            env=self.env,
+        )
+        self.assertIn("excluded 1 prompt", res.stdout)
+        self.assertIn("Updated prompt note", res.stdout)
+
+        # Note on commit now omits prompt #2
+        raw_after = gpn.get_note_content(sha, repo_root=self.repo_dir)
+        notes_after = gpn.parse_notes(raw_after)
+        prompts_after = [p.text for p in notes_after[0].prompts]
+        self.assertEqual(prompts_after, ["Implement data layer", "Initial architecture plan"])
+
+        # 3. Run session drop -i toggling prompt #2 again (restoring it)
+        cmd_drop_i = [
+            "python3",
+            str(Path(gpn.__file__).resolve()),
+            "session",
+            "drop",
+            "-i",
+        ]
+        res_restore = subprocess.run(
+            cmd_drop_i,
+            cwd=self.repo_dir,
+            input="2\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            env=self.env,
+        )
+        self.assertIn("restored 1 prompt", res_restore.stdout)
+
+        # Note on commit has all 3 prompts again
+        raw_restored = gpn.get_note_content(sha, repo_root=self.repo_dir)
+        notes_restored = gpn.parse_notes(raw_restored)
+        prompts_restored = [p.text for p in notes_restored[0].prompts]
+        self.assertEqual(len(prompts_restored), 3)
+        self.assertIn("Accidental query about unrelated project", prompts_restored)
+
+    def test_session_interactive_abort(self):
+        self._append_prompt("Prompt one", "2026-09-04T12:00:00Z")
+        self._append_prompt("Prompt two", "2026-09-04T12:05:00Z")
+        sha = self._commit("file.txt", "content", "feat: file")
+
+        cmd = [
+            "python3",
+            str(Path(gpn.__file__).resolve()),
+            "session",
+            "-i",
+        ]
+        res = subprocess.run(
+            cmd,
+            cwd=self.repo_dir,
+            input="q\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            env=self.env,
+        )
+        self.assertIn("Aborted prompt exclusion", res.stdout)
+
+        # Notes remain unchanged
+        raw = gpn.get_note_content(sha, repo_root=self.repo_dir)
+        notes = gpn.parse_notes(raw)
+        self.assertEqual(len(notes[0].prompts), 2)
+
 
 class TestIngestionAdapters(unittest.TestCase):
     def setUp(self):
