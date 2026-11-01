@@ -905,7 +905,7 @@ class BaseIngestionAdapter(abc.ABC):
         pass
 
     def list_candidate_sessions(
-        self, repo_root: Optional[Path] = None
+        self, repo_root: Optional[Path] = None, limit: Optional[int] = 5
     ) -> List[Dict[str, Any]]:
         """Returns candidate sessions that match the repository or working directory."""
         return []
@@ -1235,7 +1235,7 @@ class AntigravityAdapter(BaseIngestionAdapter):
         return res[0] if res else None
 
     def list_candidate_sessions(
-        self, repo_root: Optional[Path] = None
+        self, repo_root: Optional[Path] = None, limit: Optional[int] = 5
     ) -> List[Dict[str, Any]]:
         repo = repo_root or get_repo_root()
         candidates: List[Dict[str, Any]] = []
@@ -1248,6 +1248,7 @@ class AntigravityAdapter(BaseIngestionAdapter):
 
         subagent_ids = self._get_all_subagent_ids()
 
+        file_list: List[Tuple[float, str, Path, bool]] = []
         for brain in get_brain_dirs():
             if not brain.exists():
                 continue
@@ -1263,52 +1264,67 @@ class AntigravityAdapter(BaseIngestionAdapter):
 
                 try:
                     mtime = t_path.stat().st_mtime
-                    paths = self._extract_session_paths(t_path)
-                    score = self._session_match_score(paths, repo) if repo else 1
-                    if score <= 0 and sid != active_env_sid and sid != active_root_sid:
-                        continue
-
-                    parsed = self.parse_transcript(t_path, apply_session_excludes=False, repo_root=repo)
-                    if not parsed:
-                        continue
-                    prompts = parsed.get("prompts", [])
-                    if not prompts:
-                        continue
-
-                    harness, model = self.get_agent_identity(parsed.get("detected_model"))
-                    first_p = prompts[0]
-                    last_p = prompts[-1]
-                    raw_lines = [l.strip() for l in first_p.text.splitlines() if l.strip()]
-                    first_line = raw_lines[0] if raw_lines else ""
-                    for l in raw_lines:
-                        if not l.lower().startswith("workspace:") and not l.lower().startswith("work in directory:"):
-                            first_line = l
-                            break
-                    if len(first_line) > 80:
-                        first_line = first_line[:77] + "..."
-
                     is_active = (sid == active_env_sid or (active_root_sid is not None and sid == active_root_sid))
-                    match_scope = "exact worktree" if score >= 2 else "repo"
-
-                    candidates.append({
-                        "session_id": sid,
-                        "harness": harness,
-                        "model": model,
-                        "prompt_count": len(prompts),
-                        "first_prompt_text": first_line,
-                        "first_prompt_ts": first_p.timestamp,
-                        "latest_prompt_ts": last_p.timestamp,
-                        "match_scope": match_scope,
-                        "score": score,
-                        "is_active": is_active,
-                        "mtime": mtime,
-                        "transcript_path": t_path,
-                    })
+                    file_list.append((mtime, sid, t_path, is_active))
                     seen_sids.add(sid)
                 except Exception:
                     continue
 
+        # Sort newest first, with active session prioritized
+        file_list.sort(key=lambda x: (1 if x[3] else 0, x[0]), reverse=True)
+
+        for mtime, sid, t_path, is_active in file_list:
+            if limit is not None and len(candidates) >= limit:
+                if not (active_env_sid or active_root_sid) or any(c["is_active"] for c in candidates):
+                    break
+
+            try:
+                paths = self._extract_session_paths(t_path)
+                score = self._session_match_score(paths, repo) if repo else 1
+                if score <= 0 and not is_active:
+                    continue
+
+                parsed = self.parse_transcript(t_path, apply_session_excludes=False, repo_root=repo)
+                if not parsed:
+                    continue
+                prompts = parsed.get("prompts", [])
+                if not prompts:
+                    continue
+
+                harness, model = self.get_agent_identity(parsed.get("detected_model"))
+                first_p = prompts[0]
+                last_p = prompts[-1]
+                raw_lines = [l.strip() for l in first_p.text.splitlines() if l.strip()]
+                first_line = raw_lines[0] if raw_lines else ""
+                for l in raw_lines:
+                    if not l.lower().startswith("workspace:") and not l.lower().startswith("work in directory:"):
+                        first_line = l
+                        break
+                if len(first_line) > 80:
+                    first_line = first_line[:77] + "..."
+
+                match_scope = "exact worktree" if score >= 2 else "repo"
+
+                candidates.append({
+                    "session_id": sid,
+                    "harness": harness,
+                    "model": model,
+                    "prompt_count": len(prompts),
+                    "first_prompt_text": first_line,
+                    "first_prompt_ts": first_p.timestamp,
+                    "latest_prompt_ts": last_p.timestamp,
+                    "match_scope": match_scope,
+                    "score": score,
+                    "is_active": is_active,
+                    "mtime": mtime,
+                    "transcript_path": t_path,
+                })
+            except Exception:
+                continue
+
         candidates.sort(key=lambda x: (1 if x["is_active"] else 0, x["score"], x["mtime"]))
+        if limit is not None and len(candidates) > limit:
+            candidates = candidates[-limit:]
         return candidates
 
     def get_agent_identity(
@@ -1826,7 +1842,7 @@ class ClaudeCodeAdapter(BaseIngestionAdapter):
         return None
 
     def list_candidate_sessions(
-        self, repo_root: Optional[Path] = None
+        self, repo_root: Optional[Path] = None, limit: Optional[int] = 5
     ) -> List[Dict[str, Any]]:
         repo = repo_root or get_repo_root()
         dirs = self._get_claude_dirs(repo_root=repo)
@@ -1839,6 +1855,7 @@ class ClaudeCodeAdapter(BaseIngestionAdapter):
         candidates: List[Dict[str, Any]] = []
         seen_sids: Set[str] = set()
 
+        file_list: List[Tuple[float, str, Path, bool]] = []
         for d in dirs:
             if not d.exists():
                 continue
@@ -1847,54 +1864,68 @@ class ClaudeCodeAdapter(BaseIngestionAdapter):
                 sid = fpath.stem
                 if sid in seen_sids:
                     continue
+                seen_sids.add(sid)
                 try:
                     mtime = fpath.stat().st_mtime
-                    fpath_str = str(fpath).lower()
-                    in_repo = any(r in fpath_str for r in repo_strs) or self._transcript_cwd_in_repo(fpath, worktree_paths)
-                    if not in_repo and sid != active_sid:
-                        continue
-
-                    parsed = self.parse_transcript_file(
-                        fpath,
-                        apply_session_excludes=False,
-                        repo_root=repo,
-                    )
-                    if not parsed or not parsed.get("prompts"):
-                        continue
-
-                    prompts = parsed["prompts"]
-                    harness, model = self.get_agent_identity(parsed.get("detected_model"))
-                    first_p = prompts[0]
-                    last_p = prompts[-1]
-                    raw_lines = [l.strip() for l in first_p.text.splitlines() if l.strip()]
-                    first_line = raw_lines[0] if raw_lines else ""
-                    for l in raw_lines:
-                        if not l.lower().startswith("workspace:") and not l.lower().startswith("work in directory:"):
-                            first_line = l
-                            break
-                    if len(first_line) > 80:
-                        first_line = first_line[:77] + "..."
-
                     is_active = (sid == active_sid)
-                    candidates.append({
-                        "session_id": sid,
-                        "harness": harness,
-                        "model": model,
-                        "prompt_count": len(prompts),
-                        "first_prompt_text": first_line,
-                        "first_prompt_ts": first_p.timestamp,
-                        "latest_prompt_ts": last_p.timestamp,
-                        "match_scope": "exact worktree" if in_repo else "repo",
-                        "score": 2 if in_repo else 1,
-                        "is_active": is_active,
-                        "mtime": mtime,
-                        "transcript_path": fpath,
-                    })
-                    seen_sids.add(sid)
+                    file_list.append((mtime, sid, fpath, is_active))
                 except Exception:
                     continue
 
+        # Sort newest first, with active session prioritized
+        file_list.sort(key=lambda x: (1 if x[3] else 0, x[0]), reverse=True)
+
+        for mtime, sid, fpath, is_active in file_list:
+            if limit is not None and len(candidates) >= limit:
+                if not active_sid or any(c["is_active"] for c in candidates):
+                    break
+            try:
+                fpath_str = str(fpath).lower()
+                in_repo = any(r in fpath_str for r in repo_strs) or self._transcript_cwd_in_repo(fpath, worktree_paths)
+                if not in_repo and not is_active:
+                    continue
+
+                parsed = self.parse_transcript_file(
+                    fpath,
+                    apply_session_excludes=False,
+                    repo_root=repo,
+                )
+                if not parsed or not parsed.get("prompts"):
+                    continue
+
+                prompts = parsed["prompts"]
+                harness, model = self.get_agent_identity(parsed.get("detected_model"))
+                first_p = prompts[0]
+                last_p = prompts[-1]
+                raw_lines = [l.strip() for l in first_p.text.splitlines() if l.strip()]
+                first_line = raw_lines[0] if raw_lines else ""
+                for l in raw_lines:
+                    if not l.lower().startswith("workspace:") and not l.lower().startswith("work in directory:"):
+                        first_line = l
+                        break
+                if len(first_line) > 80:
+                    first_line = first_line[:77] + "..."
+
+                candidates.append({
+                    "session_id": sid,
+                    "harness": harness,
+                    "model": model,
+                    "prompt_count": len(prompts),
+                    "first_prompt_text": first_line,
+                    "first_prompt_ts": first_p.timestamp,
+                    "latest_prompt_ts": last_p.timestamp,
+                    "match_scope": "exact worktree" if in_repo else "repo",
+                    "score": 2 if in_repo else 1,
+                    "is_active": is_active,
+                    "mtime": mtime,
+                    "transcript_path": fpath,
+                })
+            except Exception:
+                continue
+
         candidates.sort(key=lambda x: (1 if x["is_active"] else 0, x["score"], x["mtime"]))
+        if limit is not None and len(candidates) > limit:
+            candidates = candidates[-limit:]
         return candidates
 
 
@@ -2372,7 +2403,7 @@ class OpencodeAdapter(BaseIngestionAdapter):
         return None
 
     def list_candidate_sessions(
-        self, repo_root: Optional[Path] = None
+        self, repo_root: Optional[Path] = None, limit: Optional[int] = 5
     ) -> List[Dict[str, Any]]:
         repo = repo_root or get_repo_root()
         db_paths = self._get_db_paths(repo_root=repo)
@@ -2425,7 +2456,7 @@ class OpencodeAdapter(BaseIngestionAdapter):
                                OR p.worktree IN ({placeholders})
                                OR pd.directory IN ({placeholders}))
                         GROUP BY s.id
-                        ORDER BY s.time_updated ASC
+                        ORDER BY s.time_updated DESC
                     """
                     params = [exact_repo_str, exact_repo_raw] + repo_paths_str + repo_paths_str + repo_paths_str + repo_paths_str
                     try:
@@ -2433,12 +2464,12 @@ class OpencodeAdapter(BaseIngestionAdapter):
                         rows = cur.fetchall()
                     except Exception:
                         cur.execute(
-                            f"SELECT *, 2 as score FROM session WHERE (parent_id IS NULL OR parent_id = '') AND directory IN ({placeholders}) ORDER BY time_updated ASC",
+                            f"SELECT *, 2 as score FROM session WHERE (parent_id IS NULL OR parent_id = '') AND directory IN ({placeholders}) ORDER BY time_updated DESC",
                             repo_paths_str,
                         )
                         rows = cur.fetchall()
                 else:
-                    cur.execute("SELECT *, 1 as score FROM session WHERE (parent_id IS NULL OR parent_id = '') ORDER BY time_updated ASC")
+                    cur.execute("SELECT *, 1 as score FROM session WHERE (parent_id IS NULL OR parent_id = '') ORDER BY time_updated DESC")
                     rows = cur.fetchall()
 
                 conn.close()
@@ -2446,6 +2477,9 @@ class OpencodeAdapter(BaseIngestionAdapter):
                 continue
 
             for r in rows:
+                if limit is not None and len(candidates) >= limit:
+                    if not (active_sid or active_root_sid) or any(c["is_active"] for c in candidates):
+                        break
                 if "parent_id" in r.keys() and r["parent_id"]:
                     continue
                 sid = r["id"]
@@ -2494,6 +2528,8 @@ class OpencodeAdapter(BaseIngestionAdapter):
                 seen_sids.add(sid)
 
         candidates.sort(key=lambda x: (1 if x["is_active"] else 0, x["score"], x["mtime"]))
+        if limit is not None and len(candidates) > limit:
+            candidates = candidates[-limit:]
         return candidates
 
 
@@ -2688,6 +2724,7 @@ class AdapterRegistry:
         self,
         repo_root: Optional[Path] = None,
         harness_name: Optional[str] = None,
+        limit: Optional[int] = 5,
     ) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         seen_sids: Set[str] = set()
@@ -2696,12 +2733,14 @@ class AdapterRegistry:
         for adapter in adapters:
             if not adapter or adapter.name == "manual":
                 continue
-            for sess in adapter.list_candidate_sessions(repo_root=repo_root):
+            for sess in adapter.list_candidate_sessions(repo_root=repo_root, limit=limit):
                 if sess["session_id"] not in seen_sids:
                     results.append(sess)
                     seen_sids.add(sess["session_id"])
 
         results.sort(key=lambda x: (1 if x["is_active"] else 0, x["score"], x["mtime"]))
+        if limit is not None and len(results) > limit:
+            results = results[-limit:]
         return results
 
 
@@ -5004,10 +5043,14 @@ def _run_interactive_session(
 def cmd_list_sessions(args: argparse.Namespace) -> int:
     """Lists candidate agent sessions matching the repository or worktree."""
     repo_root = get_repo_root()
-    candidates = REGISTRY.list_candidate_sessions(repo_root=repo_root)
+    limit = getattr(args, "limit", 5)
+    if limit is not None and limit <= 0:
+        limit = None
+    candidates = REGISTRY.list_candidate_sessions(repo_root=repo_root, limit=limit)
     if not candidates:
         print(f"No candidate sessions found for {repo_root}.")
         return 0
+
     print(f"Candidate sessions for {repo_root}:")
     for sess in candidates:
         active_str = " [ACTIVE]" if sess["is_active"] else ""
@@ -5738,6 +5781,13 @@ def main():
         "list-sessions",
         help="List candidate agent sessions matching the current repository or worktree",
         parents=[base_parser],
+    )
+    p_list_sessions.add_argument(
+        "-n",
+        "--limit",
+        type=int,
+        default=5,
+        help="Number of candidate sessions to display (default: 5)",
     )
 
     # session

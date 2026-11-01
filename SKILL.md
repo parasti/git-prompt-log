@@ -270,7 +270,7 @@ git prompt-log edit HEAD
 ### Session Prompt Management (Exclusions & Retraction)
 When asked how to inspect, exclude, or retract specific prompts:
 * **Session CLI (Persistent):** Use `git prompt-log session` to manage prompt inclusion across an active session:
-  * `git prompt-log list-sessions`: List candidate agent sessions matching the current repository or worktree.
+  * `git prompt-log list-sessions`: List candidate agent sessions matching the current repository or worktree (shows up to 5 most recent sessions).
   * `git prompt-log session`: List all prompts in the active session with 1-based index numbers.
   * `git prompt-log session --session <uuid>`: Target a specific session explicitly.
   * `git prompt-log session -i` (or `git prompt-log session drop -i`): Interactive mode to tick off prompts to exclude with a visual checklist (Space to toggle, Enter to save, q to abort).

@@ -215,7 +215,7 @@ Assistant-Prompts:
 You can discover, inspect, exclude, or restore individual prompts from assistant sessions using the `session` subcommand:
 
 ```bash
-# List candidate agent sessions matching the current repository / worktree
+# List candidate agent sessions matching the current repository / worktree (up to 5 most recent)
 git prompt-log list-sessions
 
 # List prompts in the active (or latest matching) session with 1-based index numbers

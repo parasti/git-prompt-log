@@ -4508,6 +4508,39 @@ class TestCandidateSessionDiscoveryAndSafeRangeRecord(unittest.TestCase):
         self.assertIn(f"{self.session1} [ACTIVE]", res.stdout)
         self.assertLess(res.stdout.index(self.session2), res.stdout.index(self.session1))
 
+    def test_list_sessions_limits_to_five_most_recent(self):
+        script_path = str(bin_path)
+        extra_sessions = [f"33333333-aaaa-bbbb-cccc-{i:012d}" for i in range(1, 6)]
+        for idx, sid in enumerate(extra_sessions, start=1):
+            s_dir = self.brain_dir / sid / ".system_generated" / "logs"
+            s_dir.mkdir(parents=True, exist_ok=True)
+            steps = [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": f"Workspace: {self.repo_dir}\nExtra prompt {idx}", "created_at": f"2026-09-04T13:0{idx}:00Z"},
+            ]
+            with open(s_dir / "transcript.jsonl", "w", encoding="utf-8") as f:
+                for s in steps:
+                    f.write(json.dumps(s) + "\n")
+            os.utime(s_dir / "transcript.jsonl", (1788523200 + idx * 100, 1788523200 + idx * 100))
+
+        res = subprocess.run(["python3", script_path, "list-sessions"], cwd=self.repo_dir, env=self.env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        self.assertNotIn(self.session1, res.stdout)
+        self.assertNotIn(self.session2, res.stdout)
+        for sid in extra_sessions:
+            self.assertIn(sid, res.stdout)
+
+        for i in range(len(extra_sessions) - 1):
+            self.assertLess(res.stdout.index(extra_sessions[i]), res.stdout.index(extra_sessions[i + 1]))
+
+        # Verify discovery-level short-circuiting: adapter parses at most 5 transcripts when limit=5
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            antigravity_adapter = gpn.REGISTRY.get("antigravity")
+            with mock.patch.object(antigravity_adapter, "parse_transcript", wraps=antigravity_adapter.parse_transcript) as mock_parse:
+                sessions = antigravity_adapter.list_candidate_sessions(repo_root=self.repo_dir, limit=5)
+                self.assertEqual(len(sessions), 5)
+                self.assertEqual(mock_parse.call_count, 5)
+
     def test_candidate_sessions_api_orders_most_recent_at_bottom(self):
         with mock.patch.dict(os.environ, self.env, clear=True):
             antigravity_adapter = gpn.REGISTRY.get("antigravity")
