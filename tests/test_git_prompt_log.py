@@ -5430,6 +5430,189 @@ class TestSessionDropTrailAndExportSafety(unittest.TestCase):
         self.assertIn("unrelated-session-abc", head_note)
 
 
+class TestGitHubCheckWorkflow(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="gpn_gh_check_"))
+        self.repo_dir = self.tmp_dir / "repo"
+        self.repo_dir.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.repo_dir, check=True)
+        (self.repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: initial commit"], cwd=self.repo_dir, check=True, capture_output=True)
+        self.script_path = str(bin_path)
+        self.env = os.environ.copy()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _run_analyzer(self, extra_env: dict) -> dict:
+        repo_script = Path(__file__).resolve().parent.parent / ".github" / "scripts" / "prompt_log_check.py"
+        runner_temp = self.tmp_dir / "runner_temp"
+        runner_temp.mkdir(exist_ok=True)
+        step_summary = runner_temp / "step_summary.md"
+        if step_summary.exists():
+            step_summary.unlink()
+        env = self.env.copy()
+        env.update({
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_STEP_SUMMARY": str(step_summary),
+            "GITHUB_REPO": "parasti/git-prompt-log",
+            "SERVER_URL": "https://github.com",
+        })
+        env.update(extra_env)
+        subprocess.run(["python3", str(repo_script)], cwd=self.repo_dir, env=env, check=True, capture_output=True, text=True)
+        payload_path = runner_temp / "prompt_log_check_payload.json"
+        self.assertTrue(payload_path.exists())
+        return json.loads(payload_path.read_text(encoding="utf-8"))
+
+    def test_repo_workflow_matches_cli_template(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        repo_workflow = repo_root / ".github" / "workflows" / "prompt-log-check.yml"
+        repo_script = repo_root / ".github" / "scripts" / "prompt_log_check.py"
+        self.assertTrue(repo_workflow.exists(), "Repository .github/workflows/prompt-log-check.yml should exist")
+        self.assertTrue(repo_script.exists(), "Repository .github/scripts/prompt_log_check.py should exist")
+        self.assertEqual(repo_workflow.read_text(encoding="utf-8"), gpn.GITHUB_CHECK_WORKFLOW_TEMPLATE)
+        self.assertEqual(repo_script.read_text(encoding="utf-8"), gpn.GITHUB_CHECK_SCRIPT_TEMPLATE)
+
+    def test_init_and_deinit_github_check_workflow(self):
+        res = subprocess.run(
+            ["python3", self.script_path, "init", "--github-check"],
+            cwd=self.repo_dir,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        wf_path = self.repo_dir / ".github" / "workflows" / "prompt-log-check.yml"
+        script_path = self.repo_dir / ".github" / "scripts" / "prompt_log_check.py"
+        self.assertTrue(wf_path.exists())
+        self.assertTrue(script_path.exists())
+        self.assertEqual(wf_path.read_text(encoding="utf-8"), gpn.GITHUB_CHECK_WORKFLOW_TEMPLATE)
+        self.assertEqual(script_path.read_text(encoding="utf-8"), gpn.GITHUB_CHECK_SCRIPT_TEMPLATE)
+        self.assertIn("Created GitHub Check workflow", res.stdout)
+        self.assertIn("Created GitHub Check script", res.stdout)
+
+        # Idempotent re-run
+        res2 = subprocess.run(
+            ["python3", self.script_path, "init", "--github-check"],
+            cwd=self.repo_dir,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("already up-to-date", res2.stdout)
+
+        # Deinit removes workflow, script, and empty .github dirs
+        res3 = subprocess.run(
+            ["python3", self.script_path, "deinit", "--github-check"],
+            cwd=self.repo_dir,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertFalse(wf_path.exists())
+        self.assertFalse(script_path.exists())
+        self.assertFalse((self.repo_dir / ".github").exists())
+        self.assertIn("Removed GitHub Check workflow", res3.stdout)
+        self.assertIn("Removed GitHub Check script", res3.stdout)
+
+    def test_github_check_analyzer_pr_push_squash_and_neutral(self):
+        base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        # 1. Unprompted commit -> neutral
+        (self.repo_dir / "human.txt").write_text("human\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: human commit"], cwd=self.repo_dir, check=True, capture_output=True)
+        human_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        neutral_payload = self._run_analyzer({
+            "EVENT_NAME": "push",
+            "PUSH_SHA": human_sha,
+            "PUSH_BEFORE": base_sha,
+        })
+        self.assertEqual(neutral_payload["conclusion"], "neutral")
+        self.assertEqual(neutral_payload["details_url"], "")
+        self.assertIn("No prompt log recorded", neutral_payload["title"])
+
+        # 2. Feature branch with prompted commit + exported prompt log
+        subprocess.run(["git", "checkout", "-b", "feat/check"], cwd=self.repo_dir, check=True, capture_output=True)
+        (self.repo_dir / "feat.txt").write_text("feature\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: add prompt check"], cwd=self.repo_dir, check=True, capture_output=True)
+        feat_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        note = (
+            "Assistant-Session: 12345678-aaaa-bbbb-cccc-1234567890ab\n"
+            "Assistant-Harness: Antigravity CLI 1.5.0\n"
+            "Assistant-Model: Gemini 4 Hydrogen (Medium)\n"
+            "Assistant-Recorded: 2026-11-27 12:00:00 UTC\n\n"
+            "Assistant-Prompts:\n"
+            "  [2026-11-27 11:55:00 UTC] Build a GitHub check for prompt logs\n"
+        )
+        gpn.write_note_content(feat_sha, note, repo_root=self.repo_dir)
+
+        subprocess.run(
+            ["python3", self.script_path, "export", "--range", f"{human_sha}..HEAD", "--commit", "--slug", "gh_check"],
+            cwd=self.repo_dir,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        pr_head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+        exported_files = list((self.repo_dir / "prompts").glob("*_gh_check.md"))
+        self.assertEqual(len(exported_files), 1)
+        rel_prompt = exported_files[0].relative_to(self.repo_dir).as_posix()
+
+        # PR event: matches feat_sha by hash and pr_head_sha by touched file
+        pr_payload = self._run_analyzer({
+            "EVENT_NAME": "pull_request",
+            "PR_BASE_SHA": human_sha,
+            "PR_HEAD_SHA": pr_head_sha,
+        })
+        self.assertEqual(pr_payload["conclusion"], "success")
+        self.assertEqual(pr_payload["head_sha"], pr_head_sha)
+        self.assertEqual(pr_payload["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
+        self.assertIn(rel_prompt, pr_payload["title"])
+        self.assertIn(feat_sha[:8], pr_payload["summary"])
+        self.assertIn("12345678", pr_payload["summary"])
+        self.assertIn("Gemini 4 Hydrogen (Medium)", pr_payload["summary"])
+        self.assertIn("Build a GitHub check for prompt logs", pr_payload["summary"])
+
+        # Push event on the export commit itself -> still links via touched file
+        push_export_payload = self._run_analyzer({
+            "EVENT_NAME": "push",
+            "PUSH_SHA": pr_head_sha,
+            "PUSH_BEFORE": feat_sha,
+        })
+        self.assertEqual(push_export_payload["conclusion"], "success")
+        self.assertEqual(push_export_payload["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
+
+        # 3. Simulated rebase/squash on main (new SHA, same subject)
+        exported_content = exported_files[0].read_text(encoding="utf-8")
+        subprocess.run(["git", "checkout", "main"], cwd=self.repo_dir, check=True, capture_output=True)
+        (self.repo_dir / "prompts").mkdir(exist_ok=True)
+        (self.repo_dir / rel_prompt).write_text(exported_content, encoding="utf-8")
+        (self.repo_dir / "feat.txt").write_text("feature\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: add prompt check"], cwd=self.repo_dir, check=True, capture_output=True)
+        rebased_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+        self.assertNotEqual(rebased_sha, feat_sha)
+
+        rebased_payload = self._run_analyzer({
+            "EVENT_NAME": "push",
+            "PUSH_SHA": rebased_sha,
+            "PUSH_BEFORE": human_sha,
+        })
+        self.assertEqual(rebased_payload["conclusion"], "success")
+        self.assertIn(rebased_sha[:8], rebased_payload["summary"])
+        self.assertIn("Gemini 4 Hydrogen (Medium)", rebased_payload["summary"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
