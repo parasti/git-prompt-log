@@ -5583,6 +5583,17 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         self.assertIn("Gemini 4 Hydrogen (Medium)", pr_payload["summary"])
         self.assertIn("Build a GitHub check for prompt logs", pr_payload["summary"])
 
+        # Per-commit Check Runs cover earlier commits in PR without duplicating pr_head_sha
+        commit_checks = {c["head_sha"]: c for c in pr_payload.get("commit_checks", [])}
+        self.assertNotIn(pr_head_sha, commit_checks)
+        self.assertIn(feat_sha, commit_checks)
+        self.assertEqual(commit_checks[feat_sha]["conclusion"], "success")
+        self.assertEqual(
+            commit_checks[feat_sha]["details_url"],
+            f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}",
+        )
+        self.assertIn("Build a GitHub check for prompt logs", commit_checks[feat_sha]["summary"])
+
         # Push event on the export commit itself -> still links via touched file
         push_export_payload = self._run_analyzer({
             "EVENT_NAME": "push",
