@@ -44,24 +44,30 @@ jobs:
             const payloadPath = path.join(process.env.RUNNER_TEMP || '/tmp', 'prompt_log_check_payload.json');
             const payload = JSON.parse(fs.readFileSync(payloadPath, 'utf8'));
 
-            const params = {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              name: 'Prompt Log',
-              head_sha: payload.head_sha,
-              status: 'completed',
-              conclusion: payload.conclusion,
-              output: {
-                title: payload.title,
-                summary: payload.summary,
-              },
+            const publishCheck = async (item) => {
+              const params = {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: 'Prompt Log',
+                head_sha: item.head_sha,
+                status: 'completed',
+                conclusion: item.conclusion,
+                output: {
+                  title: item.title,
+                  summary: item.summary,
+                },
+              };
+              if (item.details_url) {
+                params.details_url = item.details_url;
+              }
+              await github.rest.checks.create(params);
             };
-            if (payload.details_url) {
-              params.details_url = payload.details_url;
-            }
 
             try {
-              await github.rest.checks.create(params);
+              await publishCheck(payload);
+              for (const item of payload.commit_checks || []) {
+                await publishCheck(item);
+              }
             } catch (err) {
               if (err && err.status === 403) {
                 core.notice('Unable to create Check Run (likely a fork PR with read-only token). Summary written to job step summary.');

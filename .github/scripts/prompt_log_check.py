@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 MAX_SUMMARY_LEN = 60000
+MAX_COMMIT_CHECKS = 50
 META_RE = re.compile(r"<!-- (?:git-prompt-log|git-prompt-note):metadata\s*(.*?)\s*-->", re.DOTALL)
 
 
@@ -251,12 +252,62 @@ def main():
     if len(summary) > MAX_SUMMARY_LEN:
         summary = summary[: MAX_SUMMARY_LEN - 64] + "\n\n_(Summary truncated due to GitHub Check Run size limit.)_"
 
+    commit_checks = []
+    earlier_rows = [row for row in commit_rows if row["sha"] != head_sha][-MAX_COMMIT_CHECKS:]
+    for row in earlier_rows:
+        c_sha = row["sha"]
+        c_url = f"{server_url}/{repo}/commit/{c_sha}"
+        if row["linked_files"]:
+            c_primary = row["linked_files"][0]
+            c_details_url = f"{server_url}/{repo}/blob/{head_sha}/{c_primary}"
+            c_conclusion = "success"
+            c_title = f"Prompt log linked: {c_primary}"
+            c_lines = [
+                f"**Commit:** [`{c_sha[:8]}`]({c_url}) {row['subject']}",
+                "",
+                "### Linked Prompt Logs",
+                "",
+            ]
+            for rel in row["linked_files"]:
+                meta = prompt_files.get(rel, {})
+                file_url = f"{server_url}/{repo}/blob/{head_sha}/{rel}"
+                exported_at = meta.get("exported_at", "unknown")
+                import_cmd = meta.get("import_command", f"git prompt-log import {rel}")
+                c_lines.append(f"- **[{rel}]({file_url})** (exported `{exported_at}`)")
+                c_lines.append(f"  - Import: `{import_cmd}`")
+            if row["sessions"]:
+                c_lines.extend(["", "### Steering Prompts", ""])
+                for s in row["sessions"]:
+                    c_lines.append(f"- **Session:** `{s['session_id']}` ({s['harness']} / {s['model']})")
+                    for ts, ptext in s["prompts"]:
+                        quoted = "\n".join(f"> {ln}" for ln in ptext.splitlines()) if ptext else "> *(empty)*"
+                        c_lines.append(f"\n**[{ts}]**\n\n{quoted}")
+            c_summary = "\n".join(c_lines)
+        else:
+            c_details_url = ""
+            c_conclusion = "neutral"
+            c_title = "No prompt log recorded for this commit"
+            c_summary = (
+                f"**Commit:** [`{c_sha[:8]}`]({c_url}) {row['subject']}\n\n"
+                "No matching `prompts/*.md` export was found for this commit."
+            )
+        if len(c_summary) > MAX_SUMMARY_LEN:
+            c_summary = c_summary[: MAX_SUMMARY_LEN - 64] + "\n\n_(Summary truncated due to GitHub Check Run size limit.)_"
+        commit_checks.append({
+            "head_sha": c_sha,
+            "conclusion": c_conclusion,
+            "title": c_title,
+            "summary": c_summary,
+            "details_url": c_details_url,
+        })
+
     payload = {
         "head_sha": head_sha,
         "conclusion": conclusion,
         "title": title,
         "summary": summary,
         "details_url": details_url,
+        "commit_checks": commit_checks,
     }
     out_path = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "prompt_log_check_payload.json"
     out_path.write_text(json.dumps(payload), encoding="utf-8")
