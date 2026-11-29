@@ -119,6 +119,7 @@ git prompt-log init
 *Options to mention or use if requested:*
 * `--no-post-commit`: Skips installing the automatic post-commit hook.
 * `-H, --harness <name>`: Explicitly configure default assistant harness (`antigravity`, `claude`, `opencode`, `manual`).
+* `--github-check`: Installs `.github/workflows/prompt-log-check.yml` to post GitHub Check Runs linking commits/PRs to matching `prompts/*.md` logs.
 
 ---
 
@@ -311,4 +312,7 @@ git prompt-log deinit
 
 # Completely remove hooks, unset local git notes config, and remove local skill
 git prompt-log deinit --all
+
+# Remove the GitHub Check Run workflow (.github/workflows/prompt-log-check.yml)
+git prompt-log deinit --github-check
 ```

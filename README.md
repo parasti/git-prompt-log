@@ -170,6 +170,7 @@ This single command:
 1. Installs `.git/hooks/post-commit` to record prompts when an assistant commits (no-op during human commits; skip with `--no-post-commit`).
 2. Installs `.git/hooks/post-rewrite` so Git automatically reconciles notes on rebase/squash.
 3. Configures repository-scoped Git notes rewriting (`notes.rewrite.rebase = true`, `notes.rewriteRef = refs/notes/commits`).
+4. Optionally installs `.github/workflows/prompt-log-check.yml` when `--github-check` is passed (`git prompt-log init --github-check`), adding a **Prompt Log** GitHub Check Run on PRs and pushes to `main`/`master` that links commits to their matching `prompts/*.md` file and displays session/prompt metadata.
 
 ---
 
@@ -402,6 +403,9 @@ git prompt-log deinit
 
 # Completely remove hooks, unset local git notes config, and delete local skill
 git prompt-log deinit --all
+
+# Remove the GitHub Check Run workflow (.github/workflows/prompt-log-check.yml)
+git prompt-log deinit --github-check
 ```
 
 *(Note: `uninstall` is supported as an alias for `deinit`, and `install` is supported as an alias for `init`.)*
