@@ -1,0 +1,71 @@
+name: Prompt Log Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+  checks: write
+  pull-requests: read
+
+jobs:
+  prompt-log:
+    name: Prompt Log
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Analyze commits and prompt logs
+        id: analyze
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_SHA: ${{ github.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: python3 .github/scripts/prompt_log_check.py
+
+      - name: Publish Prompt Log Check Run
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const payloadPath = path.join(process.env.RUNNER_TEMP || '/tmp', 'prompt_log_check_payload.json');
+            const payload = JSON.parse(fs.readFileSync(payloadPath, 'utf8'));
+
+            const params = {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              name: 'Prompt Log',
+              head_sha: payload.head_sha,
+              status: 'completed',
+              conclusion: payload.conclusion,
+              output: {
+                title: payload.title,
+                summary: payload.summary,
+              },
+            };
+            if (payload.details_url) {
+              params.details_url = payload.details_url;
+            }
+
+            try {
+              await github.rest.checks.create(params);
+            } catch (err) {
+              if (err && err.status === 403) {
+                core.notice('Unable to create Check Run (likely a fork PR with read-only token). Summary written to job step summary.');
+              } else {
+                throw err;
+              }
+            }
