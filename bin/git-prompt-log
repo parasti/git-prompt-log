@@ -5664,6 +5664,15 @@ def run_git(args):
     return res.returncode, res.stdout.strip(), res.stderr.strip()
 
 
+def format_prompt_line(ts, ptext):
+    lines = ptext.splitlines() if ptext else ["(empty)"]
+    first = f"- `[{ts}]` {lines[0]}"
+    if len(lines) == 1:
+        return first
+    rest = "\n".join(f"  {ln}" if ln else "" for ln in lines[1:])
+    return f"{first}\n{rest}"
+
+
 def parse_note_sessions(note_raw):
     sessions = []
     if not note_raw:
@@ -5877,8 +5886,7 @@ def main():
                         key = (s["session_id"], ts, ptext)
                         if key not in seen_prompts:
                             seen_prompts.add(key)
-                            quoted = "\n".join(f"> {ln}" for ln in ptext.splitlines()) if ptext else "> *(empty)*"
-                            prompt_blocks.append(f"**[{ts}]**\n\n{quoted}\n")
+                            prompt_blocks.append(format_prompt_line(ts, ptext))
             lines.append(f"<details><summary>{Path(rel).name} ({len(prompt_blocks)} prompt(s))</summary>\n")
             if session_headers:
                 lines.append("Sessions: " + ", ".join(session_headers) + "\n")
@@ -5927,8 +5935,7 @@ def main():
                 for s in row["sessions"]:
                     c_lines.append(f"- **Session:** `{s['session_id']}` ({s['harness']} / {s['model']})")
                     for ts, ptext in s["prompts"]:
-                        quoted = "\n".join(f"> {ln}" for ln in ptext.splitlines()) if ptext else "> *(empty)*"
-                        c_lines.append(f"\n**[{ts}]**\n\n{quoted}")
+                        c_lines.append(format_prompt_line(ts, ptext))
             c_summary = "\n".join(c_lines)
         else:
             c_details_url = ""
