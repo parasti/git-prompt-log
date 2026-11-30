@@ -5551,6 +5551,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
             "Assistant-Model: Gemini 4 Hydrogen (Medium)\n"
             "Assistant-Recorded: 2026-11-27 12:00:00 UTC\n\n"
             "Assistant-Prompts:\n"
+            "  [2026-11-27 11:58:00 UTC] Follow-up check refinement\n"
             "  [2026-11-27 11:55:00 UTC] Build a GitHub check for prompt logs\n"
         )
         gpn.write_note_content(feat_sha, note, repo_root=self.repo_dir)
@@ -5578,11 +5579,10 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         self.assertEqual(pr_payload["head_sha"], pr_head_sha)
         self.assertEqual(pr_payload["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
         self.assertIn(rel_prompt, pr_payload["title"])
-        self.assertIn(feat_sha[:8], pr_payload["summary"])
-        self.assertIn("12345678", pr_payload["summary"])
-        self.assertIn("Gemini 4 Hydrogen (Medium)", pr_payload["summary"])
-        self.assertIn("- `[2026-11-27 11:55:00 UTC]` Build a GitHub check for prompt logs", pr_payload["summary"])
-        self.assertNotIn("> Build a GitHub check for prompt logs", pr_payload["summary"])
+        self.assertIn(f"[{rel_prompt}](https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt})", pr_payload["summary"])
+        self.assertIn("git prompt-log import", pr_payload["summary"])
+        self.assertNotIn("### Commits", pr_payload["summary"])
+        self.assertNotIn("### Steering Prompts", pr_payload["summary"])
 
         # Per-commit Check Runs cover earlier commits in PR without duplicating pr_head_sha
         commit_checks = {c["head_sha"]: c for c in pr_payload.get("commit_checks", [])}
@@ -5593,7 +5593,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
             commit_checks[feat_sha]["details_url"],
             f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}",
         )
-        self.assertIn("- `[2026-11-27 11:55:00 UTC]` Build a GitHub check for prompt logs", commit_checks[feat_sha]["summary"])
+        self.assertIn(f"[{rel_prompt}](https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt})", commit_checks[feat_sha]["summary"])
 
         # Push event on the export commit itself -> still links via touched file
         push_export_payload = self._run_analyzer({
@@ -5621,8 +5621,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
             "PUSH_BEFORE": human_sha,
         })
         self.assertEqual(rebased_payload["conclusion"], "success")
-        self.assertIn(rebased_sha[:8], rebased_payload["summary"])
-        self.assertIn("Gemini 4 Hydrogen (Medium)", rebased_payload["summary"])
+        self.assertIn(rel_prompt, rebased_payload["summary"])
 
 
 if __name__ == "__main__":

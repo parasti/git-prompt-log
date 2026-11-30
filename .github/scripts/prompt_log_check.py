@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze commits and exported prompts/*.md files for GitHub Check Runs."""
+"""Match commits against exported prompts/*.md files for GitHub Check Runs."""
 
 import json
 import os
@@ -7,9 +7,14 @@ import re
 import subprocess
 from pathlib import Path
 
-MAX_SUMMARY_LEN = 60000
 MAX_COMMIT_CHECKS = 50
 META_RE = re.compile(r"<!-- (?:git-prompt-log|git-prompt-note):metadata\s*(.*?)\s*-->", re.DOTALL)
+EXPLAINER = (
+    "This check links commits to their exported "
+    "[git-prompt-log](https://github.com/parasti/git-prompt-log) Markdown log, "
+    "which records the AI-assisted steering prompts, session/model metadata, "
+    "and commit mappings for review and local re-hydration (`git prompt-log import`)."
+)
 
 
 def run_git(args):
@@ -17,60 +22,17 @@ def run_git(args):
     return res.returncode, res.stdout.strip(), res.stderr.strip()
 
 
-def format_prompt_line(ts, ptext):
-    lines = ptext.splitlines() if ptext else ["(empty)"]
-    first = f"- `[{ts}]` {lines[0]}"
-    if len(lines) == 1:
-        return first
-    rest = "\n".join(f"  {ln}" if ln else "" for ln in lines[1:])
-    return f"{first}\n{rest}"
-
-
-def parse_note_sessions(note_raw):
-    sessions = []
-    if not note_raw:
-        return sessions
-    blocks = re.split(r"\n---\n", note_raw.strip())
-    for block in blocks:
-        sid = harness = model = recorded = ""
-        prompts = []
-        in_prompts = False
-        cur_ts = ""
-        cur_lines = []
-        for line in block.splitlines():
-            if not in_prompts:
-                if line.startswith("Assistant-Session:"):
-                    sid = line.split(":", 1)[1].strip()
-                elif line.startswith("Assistant-Harness:"):
-                    harness = line.split(":", 1)[1].strip()
-                elif line.startswith("Assistant-Model:"):
-                    model = line.split(":", 1)[1].strip()
-                elif line.startswith("Assistant-Recorded:"):
-                    recorded = line.split(":", 1)[1].strip()
-                elif line.startswith("Assistant-Prompts:"):
-                    in_prompts = True
-            else:
-                m = re.match(r"^\s{2}\[([^\]]+)\]\s*(.*)$", line)
-                if m:
-                    if cur_ts or cur_lines:
-                        prompts.append((cur_ts, "\n".join(cur_lines).strip()))
-                    cur_ts = m.group(1).strip()
-                    cur_lines = [m.group(2)] if m.group(2) else []
-                elif line.startswith("    ") and (cur_ts or cur_lines):
-                    cur_lines.append(line[4:])
-                elif line.strip():
-                    cur_lines.append(line.strip())
-        if cur_ts or cur_lines:
-            prompts.append((cur_ts, "\n".join(cur_lines).strip()))
-        if sid or prompts:
-            sessions.append({
-                "session_id": sid,
-                "harness": harness,
-                "model": model,
-                "recorded_at": recorded,
-                "prompts": prompts,
-            })
-    return sessions
+def build_matched_summary(linked_files, prompt_files, server_url, repo, head_sha):
+    lines = ["### Linked Prompt Log" if len(linked_files) == 1 else "### Linked Prompt Logs", ""]
+    for rel in linked_files:
+        meta = prompt_files.get(rel, {})
+        file_url = f"{server_url}/{repo}/blob/{head_sha}/{rel}"
+        exported_at = meta.get("exported_at", "unknown")
+        import_cmd = meta.get("import_command", f"git prompt-log import {rel}")
+        lines.append(f"- **[{rel}]({file_url})** (exported `{exported_at}`)")
+        lines.append(f"  - Re-hydrate locally: `{import_cmd}`")
+    lines.extend(["", EXPLAINER])
+    return "\n".join(lines)
 
 
 def main():
@@ -137,13 +99,13 @@ def main():
                 chash = c.get("hash", "").strip()
                 csubj = c.get("subject", "").strip()
                 if chash:
-                    hash_index.setdefault(chash, []).append((rel, c))
+                    hash_index.setdefault(chash, []).append(rel)
                 if csubj:
-                    subject_index.setdefault(csubj, []).append((rel, c))
+                    subject_index.setdefault(csubj, []).append(rel)
 
     matched_files = []
     matched_file_set = set()
-    commit_rows = []
+    commit_links = []
 
     def add_matched_file(rel):
         if rel not in matched_file_set:
@@ -153,15 +115,13 @@ def main():
     for c in commits_in_scope:
         sha = c["sha"]
         subj = c["subject"]
-        entry_sessions = []
         linked_files = []
 
         if sha in hash_index:
-            for rel, c_meta in hash_index[sha]:
+            for rel in hash_index[sha]:
                 add_matched_file(rel)
                 if rel not in linked_files:
                     linked_files.append(rel)
-                entry_sessions.extend(parse_note_sessions(c_meta.get("note", "")))
         elif c["touched_prompts"]:
             for rel in c["touched_prompts"]:
                 add_matched_file(rel)
@@ -169,19 +129,16 @@ def main():
                     linked_files.append(rel)
         elif subj in subject_index:
             candidates = subject_index[subj]
-            preferred = [item for item in candidates if item[0] in touched_prompt_files_in_scope]
-            chosen = preferred or candidates
-            for rel, c_meta in chosen:
+            preferred = [rel for rel in candidates if rel in touched_prompt_files_in_scope]
+            for rel in (preferred or candidates):
                 add_matched_file(rel)
                 if rel not in linked_files:
                     linked_files.append(rel)
-                entry_sessions.extend(parse_note_sessions(c_meta.get("note", "")))
 
-        commit_rows.append({
+        commit_links.append({
             "sha": sha,
             "subject": subj,
             "linked_files": linked_files,
-            "sessions": entry_sessions,
         })
 
     for rel in sorted(touched_prompt_files_in_scope):
@@ -191,115 +148,40 @@ def main():
         primary_file = matched_files[0]
         details_url = f"{server_url}/{repo}/blob/{head_sha}/{primary_file}"
         conclusion = "success"
-        if len(matched_files) == 1:
-            title = f"Prompt log linked: {primary_file}"
-        else:
-            title = f"Prompt logs linked ({len(matched_files)} files, {len(commits_in_scope)} commits)"
-
-        lines = ["### Linked Prompt Logs", ""]
-        for rel in matched_files:
-            meta = prompt_files.get(rel, {})
-            file_url = f"{server_url}/{repo}/blob/{head_sha}/{rel}"
-            exported_at = meta.get("exported_at", "unknown")
-            import_cmd = meta.get("import_command", f"git prompt-log import {rel}")
-            lines.append(f"- **[{rel}]({file_url})** (exported `{exported_at}`)")
-            lines.append(f"  - Import: `{import_cmd}`")
-        lines.extend(["", "### Commits", "", "| Commit | Subject | Session | Model | Prompts | Prompt Log |", "| --- | --- | --- | --- | --- | --- |"])
-
-        for row in commit_rows:
-            short_sha = row["sha"][:8]
-            commit_url = f"{server_url}/{repo}/commit/{row['sha']}"
-            safe_subj = row["subject"].replace("|", "\\|")
-            if row["sessions"]:
-                sids = ", ".join(dict.fromkeys(f"`{s['session_id'][:8]}`" for s in row["sessions"] if s["session_id"])) or "-"
-                models = ", ".join(dict.fromkeys(s["model"] for s in row["sessions"] if s["model"])) or "-"
-                p_count = sum(len(s["prompts"]) for s in row["sessions"])
-            else:
-                sids = "-"
-                models = "-"
-                p_count = 0
-            if row["linked_files"]:
-                flinks = ", ".join(f"[{Path(f).name}]({server_url}/{repo}/blob/{head_sha}/{f})" for f in row["linked_files"])
-            else:
-                flinks = "-"
-            lines.append(f"| [`{short_sha}`]({commit_url}) | {safe_subj} | {sids} | {models} | {p_count} | {flinks} |")
-
-        lines.extend(["", "### Steering Prompts", ""])
-        for rel in matched_files:
-            meta = prompt_files.get(rel, {})
-            seen_prompts = set()
-            session_headers = []
-            prompt_blocks = []
-            for c_meta in meta.get("commits", []):
-                for s in parse_note_sessions(c_meta.get("note", "")):
-                    sh = f"`{s['session_id'][:8]}` ({s['harness']} / {s['model']})"
-                    if sh not in session_headers:
-                        session_headers.append(sh)
-                    for ts, ptext in s["prompts"]:
-                        key = (s["session_id"], ts, ptext)
-                        if key not in seen_prompts:
-                            seen_prompts.add(key)
-                            prompt_blocks.append(format_prompt_line(ts, ptext))
-            lines.append(f"<details><summary>{Path(rel).name} ({len(prompt_blocks)} prompt(s))</summary>\n")
-            if session_headers:
-                lines.append("Sessions: " + ", ".join(session_headers) + "\n")
-            lines.extend(prompt_blocks or ["_No steering prompts found in metadata._\n"])
-            lines.append("</details>\n")
-
-        summary = "\n".join(lines)
+        title = (
+            f"Prompt log linked: {primary_file}"
+            if len(matched_files) == 1
+            else f"Prompt logs linked ({len(matched_files)} files)"
+        )
+        summary = build_matched_summary(matched_files, prompt_files, server_url, repo, head_sha)
     else:
         details_url = ""
         conclusion = "neutral"
-        title = "No prompt log recorded for these commits"
+        title = "No prompt log recorded"
         summary = (
-            "No matching `prompts/*.md` export was found for the commits in this run.\n\n"
+            "No matching `prompts/*.md` export was found for these commits.\n\n"
+            f"{EXPLAINER}\n\n"
             "If this work was AI-assisted, export and commit the prompt log with:\n"
             "```bash\ngit prompt-log export --commit\n```"
         )
 
-    if len(summary) > MAX_SUMMARY_LEN:
-        summary = summary[: MAX_SUMMARY_LEN - 64] + "\n\n_(Summary truncated due to GitHub Check Run size limit.)_"
-
     commit_checks = []
-    earlier_rows = [row for row in commit_rows if row["sha"] != head_sha][-MAX_COMMIT_CHECKS:]
-    for row in earlier_rows:
+    for row in [r for r in commit_links if r["sha"] != head_sha][-MAX_COMMIT_CHECKS:]:
         c_sha = row["sha"]
-        c_url = f"{server_url}/{repo}/commit/{c_sha}"
         if row["linked_files"]:
             c_primary = row["linked_files"][0]
             c_details_url = f"{server_url}/{repo}/blob/{head_sha}/{c_primary}"
             c_conclusion = "success"
             c_title = f"Prompt log linked: {c_primary}"
-            c_lines = [
-                f"**Commit:** [`{c_sha[:8]}`]({c_url}) {row['subject']}",
-                "",
-                "### Linked Prompt Logs",
-                "",
-            ]
-            for rel in row["linked_files"]:
-                meta = prompt_files.get(rel, {})
-                file_url = f"{server_url}/{repo}/blob/{head_sha}/{rel}"
-                exported_at = meta.get("exported_at", "unknown")
-                import_cmd = meta.get("import_command", f"git prompt-log import {rel}")
-                c_lines.append(f"- **[{rel}]({file_url})** (exported `{exported_at}`)")
-                c_lines.append(f"  - Import: `{import_cmd}`")
-            if row["sessions"]:
-                c_lines.extend(["", "### Steering Prompts", ""])
-                for s in row["sessions"]:
-                    c_lines.append(f"- **Session:** `{s['session_id']}` ({s['harness']} / {s['model']})")
-                    for ts, ptext in s["prompts"]:
-                        c_lines.append(format_prompt_line(ts, ptext))
-            c_summary = "\n".join(c_lines)
+            c_summary = build_matched_summary(row["linked_files"], prompt_files, server_url, repo, head_sha)
         else:
             c_details_url = ""
             c_conclusion = "neutral"
-            c_title = "No prompt log recorded for this commit"
+            c_title = "No prompt log recorded"
             c_summary = (
-                f"**Commit:** [`{c_sha[:8]}`]({c_url}) {row['subject']}\n\n"
-                "No matching `prompts/*.md` export was found for this commit."
+                "No matching `prompts/*.md` export was found for this commit.\n\n"
+                f"{EXPLAINER}"
             )
-        if len(c_summary) > MAX_SUMMARY_LEN:
-            c_summary = c_summary[: MAX_SUMMARY_LEN - 64] + "\n\n_(Summary truncated due to GitHub Check Run size limit.)_"
         commit_checks.append({
             "head_sha": c_sha,
             "conclusion": c_conclusion,
