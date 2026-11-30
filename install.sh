@@ -64,9 +64,36 @@ fi
 
 echo "==> Installing git-prompt-log CLI..."
 
-# 1. Install CLI binary
+# 1. Install CLI binary (preprocessing in embedded GitHub Check templates)
 mkdir -p "${BIN_DIR}"
-install -m 755 "${SOURCE_BIN}" "${BIN_DIR}/git-prompt-log"
+TMP_BIN="$(mktemp)"
+trap 'rm -f "${TMP_BIN}"' EXIT
+python3 - "${SCRIPT_DIR}" "${SOURCE_BIN}" "${TMP_BIN}" <<'PY'
+import sys
+from pathlib import Path
+
+repo_dir, src_bin, out_bin = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+content = src_bin.read_text(encoding="utf-8")
+wf_path = repo_dir / ".github" / "workflows" / "prompt-log-check.yml"
+script_path = repo_dir / ".github" / "scripts" / "prompt_log_check.py"
+
+if wf_path.exists() and script_path.exists():
+    wf_literal = repr(wf_path.read_text(encoding="utf-8"))
+    script_literal = repr(script_path.read_text(encoding="utf-8"))
+    content = content.replace(
+        "_EMBEDDED_GITHUB_CHECK_WORKFLOW: Optional[str] = None",
+        f"_EMBEDDED_GITHUB_CHECK_WORKFLOW: Optional[str] = {wf_literal}",
+        1,
+    )
+    content = content.replace(
+        "_EMBEDDED_GITHUB_CHECK_SCRIPT: Optional[str] = None",
+        f"_EMBEDDED_GITHUB_CHECK_SCRIPT: Optional[str] = {script_literal}",
+        1,
+    )
+
+out_bin.write_text(content, encoding="utf-8")
+PY
+install -m 755 "${TMP_BIN}" "${BIN_DIR}/git-prompt-log"
 echo "  [+] Installed executable: ${BIN_DIR}/git-prompt-log"
 
 # Helper for interactive prompt

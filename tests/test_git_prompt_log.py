@@ -5467,16 +5467,38 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         self.assertTrue(payload_path.exists())
         return json.loads(payload_path.read_text(encoding="utf-8"))
 
-    def test_repo_workflow_matches_cli_template(self):
+    def test_install_sh_embeds_github_check_templates(self):
         repo_root = Path(__file__).resolve().parent.parent
-        repo_workflow = repo_root / ".github" / "workflows" / "prompt-log-check.yml"
-        repo_script = repo_root / ".github" / "scripts" / "prompt_log_check.py"
-        self.assertTrue(repo_workflow.exists(), "Repository .github/workflows/prompt-log-check.yml should exist")
-        self.assertTrue(repo_script.exists(), "Repository .github/scripts/prompt_log_check.py should exist")
-        self.assertEqual(repo_workflow.read_text(encoding="utf-8"), gpn.GITHUB_CHECK_WORKFLOW_TEMPLATE)
-        self.assertEqual(repo_script.read_text(encoding="utf-8"), gpn.GITHUB_CHECK_SCRIPT_TEMPLATE)
+        install_prefix = self.tmp_dir / "prefix"
+        subprocess.run(
+            ["bash", str(repo_root / "install.sh"), "--prefix", str(install_prefix), "--no-skill"],
+            cwd=repo_root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        installed_bin = install_prefix / "bin" / "git-prompt-log"
+        self.assertTrue(installed_bin.exists())
+        self.assertFalse((install_prefix / ".github").exists())
+
+        subprocess.run(
+            ["python3", str(installed_bin), "init", "--github-check"],
+            cwd=self.repo_dir,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        wf_path = self.repo_dir / ".github" / "workflows" / "prompt-log-check.yml"
+        script_path = self.repo_dir / ".github" / "scripts" / "prompt_log_check.py"
+        self.assertTrue(wf_path.exists())
+        self.assertTrue(script_path.exists())
+        self.assertEqual(wf_path.read_text(encoding="utf-8"), (repo_root / ".github" / "workflows" / "prompt-log-check.yml").read_text(encoding="utf-8"))
+        self.assertEqual(script_path.read_text(encoding="utf-8"), (repo_root / ".github" / "scripts" / "prompt_log_check.py").read_text(encoding="utf-8"))
 
     def test_init_and_deinit_github_check_workflow(self):
+        repo_root = Path(__file__).resolve().parent.parent
         res = subprocess.run(
             ["python3", self.script_path, "init", "--github-check"],
             cwd=self.repo_dir,
@@ -5489,8 +5511,8 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         script_path = self.repo_dir / ".github" / "scripts" / "prompt_log_check.py"
         self.assertTrue(wf_path.exists())
         self.assertTrue(script_path.exists())
-        self.assertEqual(wf_path.read_text(encoding="utf-8"), gpn.GITHUB_CHECK_WORKFLOW_TEMPLATE)
-        self.assertEqual(script_path.read_text(encoding="utf-8"), gpn.GITHUB_CHECK_SCRIPT_TEMPLATE)
+        self.assertEqual(wf_path.read_text(encoding="utf-8"), (repo_root / ".github" / "workflows" / "prompt-log-check.yml").read_text(encoding="utf-8"))
+        self.assertEqual(script_path.read_text(encoding="utf-8"), (repo_root / ".github" / "scripts" / "prompt_log_check.py").read_text(encoding="utf-8"))
         self.assertIn("Created GitHub Check workflow", res.stdout)
         self.assertIn("Created GitHub Check script", res.stdout)
 
@@ -5536,7 +5558,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         })
         self.assertEqual(neutral_payload["conclusion"], "neutral")
         self.assertEqual(neutral_payload["details_url"], "")
-        self.assertIn("No prompt log recorded", neutral_payload["title"])
+        self.assertIn("no prompt log recorded", neutral_payload["title"])
 
         # 2. Feature branch with prompted commit + exported prompt log
         subprocess.run(["git", "checkout", "-b", "feat/check"], cwd=self.repo_dir, check=True, capture_output=True)
@@ -5578,7 +5600,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         self.assertEqual(pr_payload["conclusion"], "success")
         self.assertEqual(pr_payload["head_sha"], pr_head_sha)
         self.assertEqual(pr_payload["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
-        self.assertIn(rel_prompt, pr_payload["title"])
+        self.assertEqual(pr_payload["title"], "this commit has an associated prompt log")
         self.assertIn(f"[{rel_prompt}](https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt})", pr_payload["summary"])
         self.assertIn("git prompt-log import", pr_payload["summary"])
         self.assertNotIn("### Commits", pr_payload["summary"])
@@ -5589,6 +5611,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         self.assertNotIn(pr_head_sha, commit_checks)
         self.assertIn(feat_sha, commit_checks)
         self.assertEqual(commit_checks[feat_sha]["conclusion"], "success")
+        self.assertEqual(commit_checks[feat_sha]["title"], "this commit has an associated prompt log")
         self.assertEqual(
             commit_checks[feat_sha]["details_url"],
             f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}",
