@@ -48,14 +48,10 @@ jobs:
               const params = {
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                name: 'Prompt Log',
+                name: 'prompt log found',
                 head_sha: item.head_sha,
                 status: 'completed',
                 conclusion: item.conclusion,
-                output: {
-                  title: item.title,
-                  summary: item.summary,
-                },
               };
               if (item.details_url) {
                 params.details_url = item.details_url;

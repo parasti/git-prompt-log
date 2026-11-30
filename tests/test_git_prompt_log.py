@@ -5558,7 +5558,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         })
         self.assertEqual(neutral_payload["conclusion"], "neutral")
         self.assertEqual(neutral_payload["details_url"], "")
-        self.assertIn("no prompt log recorded", neutral_payload["title"])
+        self.assertEqual(neutral_payload["title"], "none")
 
         # 2. Feature branch with prompted commit + exported prompt log
         subprocess.run(["git", "checkout", "-b", "feat/check"], cwd=self.repo_dir, check=True, capture_output=True)
@@ -5600,7 +5600,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         self.assertEqual(pr_payload["conclusion"], "success")
         self.assertEqual(pr_payload["head_sha"], pr_head_sha)
         self.assertEqual(pr_payload["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
-        self.assertEqual(pr_payload["title"], "this commit has an associated prompt log")
+        self.assertEqual(pr_payload["title"], "linked")
         self.assertIn(f"[{rel_prompt}](https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt})", pr_payload["summary"])
         self.assertIn("git prompt-log import", pr_payload["summary"])
         self.assertNotIn("### Commits", pr_payload["summary"])
@@ -5611,7 +5611,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         self.assertNotIn(pr_head_sha, commit_checks)
         self.assertIn(feat_sha, commit_checks)
         self.assertEqual(commit_checks[feat_sha]["conclusion"], "success")
-        self.assertEqual(commit_checks[feat_sha]["title"], "this commit has an associated prompt log")
+        self.assertEqual(commit_checks[feat_sha]["title"], "linked")
         self.assertEqual(
             commit_checks[feat_sha]["details_url"],
             f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}",

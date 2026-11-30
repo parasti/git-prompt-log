@@ -10,10 +10,9 @@ from pathlib import Path
 MAX_COMMIT_CHECKS = 50
 META_RE = re.compile(r"<!-- (?:git-prompt-log|git-prompt-note):metadata\s*(.*?)\s*-->", re.DOTALL)
 EXPLAINER = (
-    "This check links commits to their exported "
-    "[git-prompt-log](https://github.com/parasti/git-prompt-log) Markdown log, "
-    "which records the AI-assisted steering prompts, session/model metadata, "
-    "and commit mappings for review and local re-hydration (`git prompt-log import`)."
+    "Links commits to their exported "
+    "[git-prompt-log](https://github.com/parasti/git-prompt-log) Markdown log "
+    "for review and local re-hydration (`git prompt-log import`)."
 )
 
 
@@ -148,12 +147,12 @@ def main():
         primary_file = matched_files[0]
         details_url = f"{server_url}/{repo}/blob/{head_sha}/{primary_file}"
         conclusion = "success"
-        title = "this commit has an associated prompt log"
+        title = "linked"
         summary = build_matched_summary(matched_files, prompt_files, server_url, repo, head_sha)
     else:
         details_url = ""
         conclusion = "neutral"
-        title = "no prompt log recorded"
+        title = "none"
         summary = (
             "No matching `prompts/*.md` export was found for these commits.\n\n"
             f"{EXPLAINER}\n\n"
@@ -168,12 +167,12 @@ def main():
             c_primary = row["linked_files"][0]
             c_details_url = f"{server_url}/{repo}/blob/{head_sha}/{c_primary}"
             c_conclusion = "success"
-            c_title = "this commit has an associated prompt log"
+            c_title = "linked"
             c_summary = build_matched_summary(row["linked_files"], prompt_files, server_url, repo, head_sha)
         else:
             c_details_url = ""
             c_conclusion = "neutral"
-            c_title = "no prompt log recorded"
+            c_title = "none"
             c_summary = (
                 "No matching `prompts/*.md` export was found for this commit.\n\n"
                 f"{EXPLAINER}"
