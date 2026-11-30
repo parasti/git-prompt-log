@@ -148,16 +148,12 @@ def main():
         primary_file = matched_files[0]
         details_url = f"{server_url}/{repo}/blob/{head_sha}/{primary_file}"
         conclusion = "success"
-        title = (
-            f"Prompt log linked: {primary_file}"
-            if len(matched_files) == 1
-            else f"Prompt logs linked ({len(matched_files)} files)"
-        )
+        title = "this commit has an associated prompt log"
         summary = build_matched_summary(matched_files, prompt_files, server_url, repo, head_sha)
     else:
         details_url = ""
         conclusion = "neutral"
-        title = "No prompt log recorded"
+        title = "no prompt log recorded"
         summary = (
             "No matching `prompts/*.md` export was found for these commits.\n\n"
             f"{EXPLAINER}\n\n"
@@ -172,12 +168,12 @@ def main():
             c_primary = row["linked_files"][0]
             c_details_url = f"{server_url}/{repo}/blob/{head_sha}/{c_primary}"
             c_conclusion = "success"
-            c_title = f"Prompt log linked: {c_primary}"
+            c_title = "this commit has an associated prompt log"
             c_summary = build_matched_summary(row["linked_files"], prompt_files, server_url, repo, head_sha)
         else:
             c_details_url = ""
             c_conclusion = "neutral"
-            c_title = "No prompt log recorded"
+            c_title = "no prompt log recorded"
             c_summary = (
                 "No matching `prompts/*.md` export was found for this commit.\n\n"
                 f"{EXPLAINER}"

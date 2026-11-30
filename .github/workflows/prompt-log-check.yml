@@ -1,4 +1,4 @@
-name: Prompt Log Check
+name: check for prompt logs
 
 on:
   pull_request:
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   prompt-log:
-    name: Prompt Log
+    name: check for prompt logs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
