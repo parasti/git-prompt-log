@@ -1,4 +1,4 @@
-name: check for prompt logs
+name: Prompt Log
 
 on:
   pull_request:
@@ -52,6 +52,10 @@ jobs:
                 head_sha: item.head_sha,
                 status: 'completed',
                 conclusion: item.conclusion,
+                output: {
+                  title: item.title,
+                  summary: item.summary,
+                },
               };
               if (item.details_url) {
                 params.details_url = item.details_url;
