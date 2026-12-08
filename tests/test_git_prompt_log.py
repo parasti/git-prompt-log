@@ -5545,7 +5545,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
     def test_github_check_analyzer_pr_push_squash_and_neutral(self):
         base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
 
-        # 1. Unprompted commit -> neutral
+        # 1. Unprompted commit -> skipped entirely (no checks)
         (self.repo_dir / "human.txt").write_text("human\n", encoding="utf-8")
         subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
         subprocess.run(["git", "commit", "-m", "chore: human commit"], cwd=self.repo_dir, check=True, capture_output=True)
@@ -5556,9 +5556,7 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
             "PUSH_SHA": human_sha,
             "PUSH_BEFORE": base_sha,
         })
-        self.assertEqual(neutral_payload["conclusion"], "neutral")
-        self.assertEqual(neutral_payload["details_url"], "")
-        self.assertEqual(neutral_payload["title"], "none")
+        self.assertEqual(neutral_payload["checks"], [])
 
         # 2. Feature branch with prompted commit + exported prompt log
         subprocess.run(["git", "checkout", "-b", "feat/check"], cwd=self.repo_dir, check=True, capture_output=True)
@@ -5587,64 +5585,106 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
             text=True,
         )
         pr_head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+        pr_head_subj = subprocess.check_output(["git", "log", "-n", "1", "--format=%s", pr_head_sha], cwd=self.repo_dir, text=True).strip()
         exported_files = list((self.repo_dir / "prompts").glob("*_gh_check.md"))
         self.assertEqual(len(exported_files), 1)
         rel_prompt = exported_files[0].relative_to(self.repo_dir).as_posix()
 
-        # PR event: matches feat_sha by hash and pr_head_sha by touched file
+        # PR event: prompt log commit gets "contains prompt log", feat_sha gets "listed in a prompt log"
         pr_payload = self._run_analyzer({
             "EVENT_NAME": "pull_request",
             "PR_BASE_SHA": human_sha,
             "PR_HEAD_SHA": pr_head_sha,
         })
-        self.assertEqual(pr_payload["conclusion"], "success")
-        self.assertEqual(pr_payload["head_sha"], pr_head_sha)
-        self.assertEqual(pr_payload["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
-        self.assertEqual(pr_payload["title"], "linked")
-        self.assertIn(f"[{rel_prompt}](https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt})", pr_payload["summary"])
-        self.assertIn("git prompt-log import", pr_payload["summary"])
-        self.assertNotIn("### Commits", pr_payload["summary"])
-        self.assertNotIn("### Steering Prompts", pr_payload["summary"])
+        checks_by_sha = {c["head_sha"]: c for c in pr_payload["checks"]}
+        self.assertEqual(set(checks_by_sha.keys()), {pr_head_sha, feat_sha})
 
-        # Per-commit Check Runs cover earlier commits in PR without duplicating pr_head_sha
-        commit_checks = {c["head_sha"]: c for c in pr_payload.get("commit_checks", [])}
-        self.assertNotIn(pr_head_sha, commit_checks)
-        self.assertIn(feat_sha, commit_checks)
-        self.assertEqual(commit_checks[feat_sha]["conclusion"], "success")
-        self.assertEqual(commit_checks[feat_sha]["title"], "linked")
-        self.assertEqual(
-            commit_checks[feat_sha]["details_url"],
-            f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}",
-        )
-        self.assertIn(f"[{rel_prompt}](https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt})", commit_checks[feat_sha]["summary"])
+        prompt_check = checks_by_sha[pr_head_sha]
+        self.assertEqual(prompt_check["name"], "contains prompt log")
+        self.assertEqual(prompt_check["conclusion"], "success")
+        self.assertEqual(prompt_check["title"], "1 commit listed")
+        self.assertEqual(prompt_check["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
+        self.assertIn(f"[{rel_prompt}](https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt})", prompt_check["summary"])
+        self.assertIn(f"[`{feat_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{feat_sha})", prompt_check["summary"])
+        self.assertNotIn("exported `", prompt_check["summary"])
+        self.assertNotIn(pr_head_subj, prompt_check["summary"])
 
-        # Push event on the export commit itself -> still links via touched file
+        linked_check = checks_by_sha[feat_sha]
+        self.assertEqual(linked_check["name"], "listed in a prompt log")
+        self.assertEqual(linked_check["conclusion"], "success")
+        self.assertEqual(linked_check["title"], "linked")
+        self.assertEqual(linked_check["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
+        self.assertIn(f"[{rel_prompt}](https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt})", linked_check["summary"])
+        self.assertIn(f"[`{pr_head_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{pr_head_sha})", linked_check["summary"])
+        self.assertNotIn(pr_head_subj, linked_check["summary"])
+
+        # 3. Separate push with ONLY the prompt log commit -> still dispatches check to earlier feat_sha
         push_export_payload = self._run_analyzer({
             "EVENT_NAME": "push",
             "PUSH_SHA": pr_head_sha,
             "PUSH_BEFORE": feat_sha,
         })
-        self.assertEqual(push_export_payload["conclusion"], "success")
-        self.assertEqual(push_export_payload["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
+        push_checks = {c["head_sha"]: c for c in push_export_payload["checks"]}
+        self.assertEqual(set(push_checks.keys()), {pr_head_sha, feat_sha})
+        self.assertEqual(push_checks[pr_head_sha]["name"], "contains prompt log")
+        self.assertEqual(push_checks[feat_sha]["name"], "listed in a prompt log")
+        self.assertEqual(push_checks[feat_sha]["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
 
-        # 3. Simulated rebase/squash on main (new SHA, same subject)
+        # 4. Prompt log commit is NOT head (human follow-up commit after pr_head_sha)
+        (self.repo_dir / "followup.txt").write_text("followup\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: human followup"], cwd=self.repo_dir, check=True, capture_output=True)
+        followup_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        non_head_payload = self._run_analyzer({
+            "EVENT_NAME": "pull_request",
+            "PR_BASE_SHA": human_sha,
+            "PR_HEAD_SHA": followup_sha,
+        })
+        non_head_checks = {c["head_sha"]: c for c in non_head_payload["checks"]}
+        self.assertEqual(set(non_head_checks.keys()), {pr_head_sha, feat_sha})
+        self.assertNotIn(followup_sha, non_head_checks)
+        self.assertEqual(non_head_checks[feat_sha]["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{pr_head_sha}/{rel_prompt}")
+
+        # 5. Simulated squash on main (with a nonexistent pre-squash SHA in metadata) + rebased commit
         exported_content = exported_files[0].read_text(encoding="utf-8")
+        missing_sha = "deadbeef" * 5
+        exported_with_missing = exported_content.replace(feat_sha, missing_sha)
         subprocess.run(["git", "checkout", "main"], cwd=self.repo_dir, check=True, capture_output=True)
         (self.repo_dir / "prompts").mkdir(exist_ok=True)
-        (self.repo_dir / rel_prompt).write_text(exported_content, encoding="utf-8")
+        (self.repo_dir / rel_prompt).write_text(exported_with_missing, encoding="utf-8")
         (self.repo_dir / "feat.txt").write_text("feature\n", encoding="utf-8")
         subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
         subprocess.run(["git", "commit", "-m", "feat: add prompt check"], cwd=self.repo_dir, check=True, capture_output=True)
+        squash_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+        self.assertNotEqual(squash_sha, feat_sha)
+
+        squash_payload = self._run_analyzer({
+            "EVENT_NAME": "push",
+            "PUSH_SHA": squash_sha,
+            "PUSH_BEFORE": human_sha,
+        })
+        squash_checks = {c["head_sha"]: c for c in squash_payload["checks"]}
+        self.assertEqual(set(squash_checks.keys()), {squash_sha})
+        self.assertNotIn(missing_sha, squash_checks)
+        self.assertEqual(squash_checks[squash_sha]["name"], "contains prompt log")
+        self.assertEqual(squash_checks[squash_sha]["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{squash_sha}/{rel_prompt}")
+
+        # Rebased code-only commit matching an already-committed prompts/*.md by subject
+        (self.repo_dir / "rebased.txt").write_text("rebased\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: add prompt check"], cwd=self.repo_dir, check=True, capture_output=True)
         rebased_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
-        self.assertNotEqual(rebased_sha, feat_sha)
 
         rebased_payload = self._run_analyzer({
             "EVENT_NAME": "push",
             "PUSH_SHA": rebased_sha,
-            "PUSH_BEFORE": human_sha,
+            "PUSH_BEFORE": squash_sha,
         })
-        self.assertEqual(rebased_payload["conclusion"], "success")
-        self.assertIn(rel_prompt, rebased_payload["summary"])
+        rebased_checks = {c["head_sha"]: c for c in rebased_payload["checks"]}
+        self.assertEqual(set(rebased_checks.keys()), {rebased_sha})
+        self.assertEqual(rebased_checks[rebased_sha]["name"], "listed in a prompt log")
+        self.assertEqual(rebased_checks[rebased_sha]["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{squash_sha}/{rel_prompt}")
 
 
 if __name__ == "__main__":

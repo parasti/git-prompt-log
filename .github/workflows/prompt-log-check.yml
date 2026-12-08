@@ -48,7 +48,7 @@ jobs:
               const params = {
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                name: 'prompt log found',
+                name: item.name,
                 head_sha: item.head_sha,
                 status: 'completed',
                 conclusion: item.conclusion,
@@ -63,15 +63,17 @@ jobs:
               await github.rest.checks.create(params);
             };
 
-            try {
-              await publishCheck(payload);
-              for (const item of payload.commit_checks || []) {
+            for (const item of payload.checks || []) {
+              try {
                 await publishCheck(item);
-              }
-            } catch (err) {
-              if (err && err.status === 403) {
-                core.notice('Unable to create Check Run (likely a fork PR with read-only token). Summary written to job step summary.');
-              } else {
-                throw err;
+              } catch (err) {
+                if (err && err.status === 403) {
+                  core.notice('Unable to create Check Run (likely a fork PR with read-only token). Summary written to job step summary.');
+                  break;
+                } else if (err && err.status === 422) {
+                  core.warning(`Skipping Check Run for ${item.head_sha}: ${err.message}`);
+                } else {
+                  throw err;
+                }
               }
             }
