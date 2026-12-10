@@ -4383,30 +4383,23 @@ def _resolve_overwrite_out_path(
     return None
 
 
-def _extract_export_file_commits_and_sessions(path: Path) -> Tuple[List[str], Set[str]]:
-    """Extracts commit hashes and session IDs from an existing prompt log file."""
-    commits: List[str] = []
-    sessions: Set[str] = set()
+def _extract_first_export_commit(path: Path) -> Optional[str]:
+    """Extracts the first commit hash from an existing prompt log file's metadata."""
     try:
         content = path.read_text(encoding="utf-8", errors="replace")
     except Exception:
-        return commits, sessions
+        return None
     meta_m = re.search(r"<!-- (?:git-prompt-log|git-prompt-note):metadata\s*(.*?)\s*-->", content, re.DOTALL)
     if meta_m:
         try:
             data = json.loads(meta_m.group(1))
             for c_entry in data.get("commits", []):
                 chash = c_entry.get("hash")
-                if chash and chash not in commits:
-                    commits.append(chash)
-                cnote = c_entry.get("note", "")
-                for sn in parse_notes(cnote):
-                    sessions.add(sn.session_id)
+                if chash:
+                    return chash
         except Exception:
             pass
-    for sm in re.finditer(r"-\s+\*\*Session:\*\*\s+`?([a-zA-Z0-9_-]+)`?", content):
-        sessions.add(sm.group(1))
-    return commits, sessions
+    return None
 
 
 def cmd_export_log(args: argparse.Namespace) -> int:
@@ -4452,6 +4445,14 @@ def cmd_export_log(args: argparse.Namespace) -> int:
             commit_range = args.range
     else:
         commit_range = args.range or default_branch_range
+        if is_overwrite and not args.range and overwrite_out_path:
+            first_sha = _extract_first_export_commit(overwrite_out_path)
+            if first_sha:
+                p_code, parent_sha, _ = run_git(["rev-parse", "--verify", f"{first_sha}^"], repo_root=repo_root)
+                if p_code == 0 and parent_sha.strip():
+                    commit_range = f"{parent_sha.strip()}..HEAD"
+                elif run_git(["cat-file", "-e", f"{first_sha}^{{commit}}"], repo_root=repo_root)[0] == 0:
+                    commit_range = "HEAD"
 
     # Resolve commits in range in chronological order
     code, out, err = run_git(["rev-list", "--reverse", commit_range], repo_root=repo_root)
@@ -4464,50 +4465,6 @@ def cmd_export_log(args: argparse.Namespace) -> int:
         raw_shas = [head_sha] if code == 0 and head_sha else []
     else:
         raw_shas = [line.strip() for line in out.strip().splitlines() if line.strip()]
-
-    if is_overwrite and not args.range and overwrite_out_path and overwrite_out_path.exists():
-        prev_file_shas, prev_file_sessions = _extract_export_file_commits_and_sessions(overwrite_out_path)
-        target_sessions = set(prev_file_sessions)
-        if active_session_id:
-            target_sessions.add(active_session_id)
-
-        preserved_shas: List[str] = []
-        for h in prev_file_shas:
-            anc_code, _, _ = run_git(["merge-base", "--is-ancestor", h, "HEAD"], repo_root=repo_root)
-            if anc_code == 0 and h not in preserved_shas:
-                preserved_shas.append(h)
-
-        between_shas: List[str] = []
-        fc_code, last_file_commit, _ = run_git(["log", "-n", "1", "--format=%H", "--", str(overwrite_out_path)], repo_root=repo_root)
-        last_file_commit = last_file_commit.strip() if fc_code == 0 else ""
-        if last_file_commit:
-            anc_code, _, _ = run_git(["merge-base", "--is-ancestor", last_file_commit, "HEAD"], repo_root=repo_root)
-            if anc_code == 0:
-                b_code, b_out, _ = run_git(["rev-list", "--reverse", f"{last_file_commit}..HEAD"], repo_root=repo_root)
-                if b_code == 0 and b_out.strip():
-                    for cand in b_out.strip().splitlines():
-                        cand = cand.strip()
-                        if not cand or cand in preserved_shas or cand in raw_shas:
-                            continue
-                        raw_note = get_note_content(cand, ref=ref, repo_root=repo_root)
-                        if not raw_note:
-                            continue
-                        cand_sids = {sn.session_id for sn in parse_notes(raw_note)}
-                        if cand_sids & target_sessions:
-                            between_shas.append(cand)
-
-        combined: List[str] = []
-        for s in preserved_shas + between_shas + raw_shas:
-            if s not in combined:
-                combined.append(s)
-        if len(combined) > 1:
-            ord_code, ord_out, _ = run_git(["rev-list", "--no-walk", "--reverse"] + combined, repo_root=repo_root)
-            if ord_code == 0 and ord_out.strip():
-                raw_shas = [line.strip() for line in ord_out.strip().splitlines() if line.strip()]
-            else:
-                raw_shas = combined
-        elif combined:
-            raw_shas = combined
 
     # Filter out prompt export commits from commit listing
     commit_shas: List[Tuple[str, str]] = []

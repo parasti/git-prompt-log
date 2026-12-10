@@ -809,16 +809,6 @@ class TestExportAndImportLog(unittest.TestCase):
         )
         gpn.write_note_content(sha2, note2.format(), repo_root=self.repo_dir)
 
-        other_sha = self._commit("other.txt", "o1", "feat: unrelated session commit")
-        other_note = gpn.SessionNote(
-            session_id="session-other",
-            harness="Antigravity CLI 1.5.20",
-            model="Gemini 4 Hydrogen (Medium)",
-            recorded_at="2026-09-04 02:07:05 UTC",
-            prompts=[gpn.PromptEntry("2026-09-04 02:07:00 UTC", "Unrelated prompt")],
-        )
-        gpn.write_note_content(other_sha, other_note.format(), repo_root=self.repo_dir)
-
         sha3 = self._commit("main3.txt", "m3", "feat: third main commit")
         p3 = gpn.PromptEntry("2026-09-04 02:10:00 UTC", "Main prompt 3")
         note3 = gpn.SessionNote(
@@ -830,7 +820,7 @@ class TestExportAndImportLog(unittest.TestCase):
         )
         gpn.write_note_content(sha3, note3.format(), repo_root=self.repo_dir)
 
-        # Overwrite on main without --range must preserve sha1 and pick up sha2 + sha3, excluding other_sha
+        # Overwrite on main without --range must re-export from sha1^..HEAD
         res2 = subprocess.run(
             ["python3", str(script_path), "export", "--overwrite", "--commit", "--session", "session-main-ovw"],
             cwd=self.repo_dir,
@@ -844,7 +834,6 @@ class TestExportAndImportLog(unittest.TestCase):
         self.assertIn(sha1[:8], updated_content)
         self.assertIn(sha2[:8], updated_content)
         self.assertIn(sha3[:8], updated_content)
-        self.assertNotIn(other_sha[:8], updated_content)
 
         # Explicit --range with --overwrite still respects the explicit range
         res3 = subprocess.run(
