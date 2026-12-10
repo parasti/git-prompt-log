@@ -5624,11 +5624,8 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
             f"Commit: [`{pr_head_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{pr_head_sha})",
             linked_check["summary"],
         )
-        self.assertIn("### Linked commits", linked_check["summary"])
-        self.assertIn(
-            f"[`{feat_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{feat_sha}) feat: add prompt check (this commit)",
-            linked_check["summary"],
-        )
+        self.assertNotIn("### Linked commits", linked_check["summary"])
+        self.assertNotIn("(this commit)", linked_check["summary"])
         self.assertNotIn("This commit is listed in", linked_check["summary"])
         self.assertNotIn("Re-hydrate locally", linked_check["summary"])
         self.assertNotIn("Links commits to their exported", linked_check["summary"])
@@ -5705,8 +5702,8 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         self.assertEqual(set(rebased_checks.keys()), {rebased_sha})
         self.assertEqual(rebased_checks[rebased_sha]["name"], "Prompt log")
         self.assertEqual(rebased_checks[rebased_sha]["title"], "Listed in prompt log")
-        self.assertIn("### Linked commits", rebased_checks[rebased_sha]["summary"])
-        self.assertIn(f"`{missing_sha[:7]}` feat: add prompt check (this commit)", rebased_checks[rebased_sha]["summary"])
+        self.assertNotIn("### Linked commits", rebased_checks[rebased_sha]["summary"])
+        self.assertNotIn("(this commit)", rebased_checks[rebased_sha]["summary"])
         self.assertEqual(rebased_checks[rebased_sha]["details_url"], f"https://github.com/parasti/git-prompt-log/blob/{squash_sha}/{rel_prompt}")
 
     def test_github_check_analyzer_multi_commit_and_plural_logs(self):
@@ -5767,17 +5764,18 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
             f"Commit: [`{prompt_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{prompt_sha})",
             checks[feat1_sha]["summary"],
         )
-        self.assertIn("### Linked commits", checks[feat1_sha]["summary"])
-        self.assertIn(f"[`{feat1_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{feat1_sha}) feat: first part (this commit)", checks[feat1_sha]["summary"])
-        self.assertIn(f"[`{feat2_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{feat2_sha}) feat: second part", checks[feat1_sha]["summary"])
-        self.assertNotIn("feat: second part (this commit)", checks[feat1_sha]["summary"])
+        self.assertNotIn("### Linked commits", checks[feat1_sha]["summary"])
+        self.assertNotIn("(this commit)", checks[feat1_sha]["summary"])
 
         self.assertEqual(checks[feat2_sha]["name"], "Prompt log")
         self.assertEqual(checks[feat2_sha]["title"], "Listed in prompt log")
-        self.assertIn("### Linked commits", checks[feat2_sha]["summary"])
-        self.assertIn(f"[`{feat2_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{feat2_sha}) feat: second part (this commit)", checks[feat2_sha]["summary"])
-        self.assertIn(f"[`{feat1_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{feat1_sha}) feat: first part", checks[feat2_sha]["summary"])
-        self.assertNotIn("feat: first part (this commit)", checks[feat2_sha]["summary"])
+        self.assertIn(
+            f"Prompt log: **[{rel_prompt}](https://github.com/parasti/git-prompt-log/blob/{prompt_sha}/{rel_prompt})**  \n"
+            f"Commit: [`{prompt_sha[:7]}`](https://github.com/parasti/git-prompt-log/commit/{prompt_sha})",
+            checks[feat2_sha]["summary"],
+        )
+        self.assertNotIn("### Linked commits", checks[feat2_sha]["summary"])
+        self.assertNotIn("(this commit)", checks[feat2_sha]["summary"])
 
         # Plural logs: a single commit adding two prompt log files referencing feat1_sha
         second_rel = "prompts/2026_11_27_120001_second.md"
