@@ -5793,6 +5793,137 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         self.assertEqual(plural_checks[plural_prompt_sha]["title"], "Contains prompt logs")
         self.assertEqual(plural_checks[feat1_sha]["title"], "Listed in prompt logs")
 
+    def test_github_check_analyzer_workflow_dispatch_backfill(self):
+        base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        # 1. First prompted commit + export
+        (self.repo_dir / "feat1.txt").write_text("one\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: first backfill"], cwd=self.repo_dir, check=True, capture_output=True)
+        feat1_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        note1 = (
+            "Assistant-Session: 32345678-aaaa-bbbb-cccc-1234567890ab\n"
+            "Assistant-Harness: Antigravity CLI 1.5.0\n"
+            "Assistant-Model: Gemini 4 Hydrogen (Medium)\n"
+            "Assistant-Recorded: 2026-11-27 12:00:00 UTC\n\n"
+            "Assistant-Prompts:\n"
+            "  [2026-11-27 11:55:00 UTC] First backfill prompt\n"
+        )
+        gpn.write_note_content(feat1_sha, note1, repo_root=self.repo_dir)
+        subprocess.run(
+            ["python3", self.script_path, "export", "--range", f"{base_sha}..HEAD", "--commit", "--slug", "backfill_one"],
+            cwd=self.repo_dir,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        p1_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+        p1_file = list((self.repo_dir / "prompts").glob("*_backfill_one.md"))[0]
+        p1_rel = p1_file.relative_to(self.repo_dir).as_posix()
+
+        # Overwrite p1_file in a later commit so p1_updated supersedes p1_sha
+        p1_file.write_text(p1_file.read_text(encoding="utf-8") + "\n<!-- updated -->\n", encoding="utf-8")
+        subprocess.run(["git", "add", p1_rel], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "prompts: update backfill_one"], cwd=self.repo_dir, check=True, capture_output=True)
+        p1_updated_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        # 2. Human commit (should be skipped)
+        (self.repo_dir / "human.txt").write_text("human\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: human work"], cwd=self.repo_dir, check=True, capture_output=True)
+        human_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        # 3. Second prompted commit + export
+        (self.repo_dir / "feat2.txt").write_text("two\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: second backfill"], cwd=self.repo_dir, check=True, capture_output=True)
+        feat2_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        note2 = (
+            "Assistant-Session: 42345678-aaaa-bbbb-cccc-1234567890ab\n"
+            "Assistant-Harness: Antigravity CLI 1.5.0\n"
+            "Assistant-Model: Gemini 4 Hydrogen (Medium)\n"
+            "Assistant-Recorded: 2026-11-28 12:00:00 UTC\n\n"
+            "Assistant-Prompts:\n"
+            "  [2026-11-28 11:55:00 UTC] Second backfill prompt\n"
+        )
+        gpn.write_note_content(feat2_sha, note2, repo_root=self.repo_dir)
+        subprocess.run(
+            ["python3", self.script_path, "export", "--range", f"{human_sha}..HEAD", "--commit", "--slug", "backfill_two"],
+            cwd=self.repo_dir,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        p2_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        # 4. Rebased commit matching a prompt log with a stale pre-rebase hash
+        (self.repo_dir / "rebased.txt").write_text("rebased\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "feat: rebased backfill"], cwd=self.repo_dir, check=True, capture_output=True)
+        rebased_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        stale_sha = "deadbeef" * 5
+        rebased_log_rel = "prompts/2026_11_29_120000_rebased.md"
+        (self.repo_dir / rebased_log_rel).write_text(
+            f"# Prompt Log\n\n"
+            f"<!-- git-prompt-log:metadata\n"
+            f'{{"commits": [{{"hash": "{stale_sha}", "subject": "feat: rebased backfill"}}]}}\n'
+            f"-->\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", rebased_log_rel], cwd=self.repo_dir, check=True)
+        subprocess.run(["git", "commit", "-m", "prompts: add rebased log"], cwd=self.repo_dir, check=True, capture_output=True)
+        p_rebased_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo_dir, text=True).strip()
+
+        # Full backfill (empty DISPATCH_RANGE)
+        full_payload = self._run_analyzer({
+            "EVENT_NAME": "workflow_dispatch",
+            "DISPATCH_RANGE": "",
+        })
+        full_checks = {c["head_sha"]: c for c in full_payload["checks"]}
+        self.assertEqual(
+            set(full_checks.keys()),
+            {p1_updated_sha, p2_sha, p_rebased_sha, feat1_sha, feat2_sha, rebased_sha},
+        )
+        self.assertNotIn(p1_sha, full_checks)
+        self.assertNotIn(human_sha, full_checks)
+        self.assertEqual(full_checks[p1_updated_sha]["title"], "Contains prompt log")
+        self.assertEqual(full_checks[feat1_sha]["title"], "Listed in prompt log")
+        self.assertIn(p1_updated_sha[:7], full_checks[feat1_sha]["summary"])
+        self.assertEqual(full_checks[rebased_sha]["title"], "Listed in prompt log")
+
+        # Scoped range: only commits in p1_updated_sha..p2_sha
+        ranged_payload = self._run_analyzer({
+            "EVENT_NAME": "workflow_dispatch",
+            "DISPATCH_RANGE": f"{p1_updated_sha}..{p2_sha}",
+        })
+        ranged_checks = {c["head_sha"]: c for c in ranged_payload["checks"]}
+        self.assertEqual(set(ranged_checks.keys()), {p2_sha, feat2_sha})
+
+        # Single commit ref: only p2_sha and its listed feat2_sha
+        single_payload = self._run_analyzer({
+            "EVENT_NAME": "workflow_dispatch",
+            "DISPATCH_RANGE": p2_sha,
+        })
+        single_checks = {c["head_sha"]: c for c in single_payload["checks"]}
+        self.assertEqual(set(single_checks.keys()), {p2_sha, feat2_sha})
+
+        # Invalid DISPATCH_RANGE exits non-zero
+        repo_script = Path(__file__).resolve().parent.parent / ".github" / "scripts" / "prompt_log_check.py"
+        bad_env = self.env.copy()
+        bad_env.update({
+            "EVENT_NAME": "workflow_dispatch",
+            "DISPATCH_RANGE": "nonexistent_ref_xyz",
+            "GITHUB_REPO": "parasti/git-prompt-log",
+            "SERVER_URL": "https://github.com",
+        })
+        bad_res = subprocess.run(["python3", str(repo_script)], cwd=self.repo_dir, env=bad_env, capture_output=True, text=True)
+        self.assertNotEqual(bad_res.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

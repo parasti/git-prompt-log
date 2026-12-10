@@ -7,6 +7,12 @@ on:
     branches:
       - main
       - master
+  workflow_dispatch:
+    inputs:
+      range:
+        description: 'Optional git commit range or ref to scan (e.g. HEAD~20..HEAD). Leave empty to backfill all prompt logs.'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -33,6 +39,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_SHA: ${{ github.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
+          DISPATCH_RANGE: ${{ inputs.range }}
         run: python3 .github/scripts/prompt_log_check.py
 
       - name: Publish Prompt Log Check Run
