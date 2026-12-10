@@ -18,15 +18,16 @@ def run_git(args):
 
 def _format_commit_bullets(commits, server_url, repo, commit_exists):
     lines = []
-    for c_hash, c_subj in commits:
+    for c_hash, c_subj, is_current in commits:
         subj_suffix = f" {c_subj}" if c_subj else ""
+        current_suffix = " (this commit)" if is_current else ""
         if c_hash and commit_exists(c_hash):
             commit_url = f"{server_url}/{repo}/commit/{c_hash}"
-            lines.append(f"- [`{c_hash[:7]}`]({commit_url}){subj_suffix}")
+            lines.append(f"- [`{c_hash[:7]}`]({commit_url}){subj_suffix}{current_suffix}")
         elif c_hash:
-            lines.append(f"- `{c_hash[:7]}`{subj_suffix}")
+            lines.append(f"- `{c_hash[:7]}`{subj_suffix}{current_suffix}")
         elif c_subj:
-            lines.append(f"- {c_subj}")
+            lines.append(f"- {c_subj}{current_suffix}")
     return lines
 
 
@@ -35,8 +36,9 @@ def build_prompt_commit_summary(rels, listed_commits, server_url, repo, p_sha, c
     if len(rels) == 1:
         rel = rels[0]
         file_url = f"{server_url}/{repo}/blob/{p_sha}/{rel}"
-        lines.append(f"**[{rel}]({file_url})**")
+        lines.append(f"Prompt log: **[{rel}]({file_url})**")
     else:
+        lines.append("Prompt logs:")
         for rel in rels:
             file_url = f"{server_url}/{repo}/blob/{p_sha}/{rel}"
             lines.append(f"- **[{rel}]({file_url})**")
@@ -48,22 +50,19 @@ def build_prompt_commit_summary(rels, listed_commits, server_url, repo, p_sha, c
     return "\n".join(lines)
 
 
-def build_linked_commit_summary(entries, other_commits, server_url, repo, commit_exists):
+def build_linked_commit_summary(entries, listed_commits, server_url, repo, commit_exists):
     lines = []
-    if len(entries) == 1:
-        rel, p_sha = entries[0]
+    for idx, (rel, p_sha) in enumerate(entries):
+        if idx > 0:
+            lines.append("")
         file_url = f"{server_url}/{repo}/blob/{p_sha}/{rel}"
         commit_url = f"{server_url}/{repo}/commit/{p_sha}"
-        lines.append(f"**[{rel}]({file_url})** in commit [`{p_sha[:7]}`]({commit_url})")
-    else:
-        for rel, p_sha in entries:
-            file_url = f"{server_url}/{repo}/blob/{p_sha}/{rel}"
-            commit_url = f"{server_url}/{repo}/commit/{p_sha}"
-            lines.append(f"- **[{rel}]({file_url})** in commit [`{p_sha[:7]}`]({commit_url})")
+        lines.append(f"Prompt log: **[{rel}]({file_url})**  ")
+        lines.append(f"Commit: [`{p_sha[:7]}`]({commit_url})")
 
-    if other_commits:
-        lines.extend(["", "### Other commits", ""])
-        lines.extend(_format_commit_bullets(other_commits, server_url, repo, commit_exists))
+    if listed_commits:
+        lines.extend(["", "### Linked commits", ""])
+        lines.extend(_format_commit_bullets(listed_commits, server_url, repo, commit_exists))
 
     return "\n".join(lines)
 
@@ -184,7 +183,7 @@ def main():
                 if key in seen_keys:
                     continue
                 seen_keys.add(key)
-                listed_commits.append((c_hash, c_subj))
+                listed_commits.append((c_hash, c_subj, False))
 
         title = "Contains prompt log" if len(rels) == 1 else "Contains prompt logs"
 
@@ -235,33 +234,37 @@ def main():
 
     for c_sha, entries in list(linked_commits.items())[-MAX_COMMIT_CHECKS:]:
         current_subject = scope_subjects.get(c_sha, "")
-        other_commits = []
-        seen_keys = set()
+        listed_commits = []
+        seen_idx = {}
         for rel, _ in entries:
             commits = prompt_files[rel].get("commits", [])
             matched_by_hash = any(c.get("hash", "").strip() == c_sha for c in commits)
             for c in commits:
                 c_hash = c.get("hash", "").strip()
                 c_subj = c.get("subject", "").strip()
-                if c_hash == c_sha:
-                    continue
-                if (
-                    not matched_by_hash
-                    and current_subject
-                    and c_subj == current_subject
-                    and (not c_hash or not commit_exists(c_hash))
-                ):
-                    continue
+                is_current = (
+                    c_hash == c_sha
+                    or (
+                        not matched_by_hash
+                        and bool(current_subject)
+                        and c_subj == current_subject
+                        and (not c_hash or not commit_exists(c_hash))
+                    )
+                )
                 key = c_hash if c_hash else ("", c_subj)
-                if key in seen_keys:
+                if key in seen_idx:
+                    if is_current:
+                        idx = seen_idx[key]
+                        prev_hash, prev_subj, _ = listed_commits[idx]
+                        listed_commits[idx] = (prev_hash, prev_subj, True)
                     continue
-                seen_keys.add(key)
-                other_commits.append((c_hash, c_subj))
+                seen_idx[key] = len(listed_commits)
+                listed_commits.append((c_hash, c_subj, is_current))
 
         primary_rel, primary_prompt_sha = entries[0]
         details_url = f"{server_url}/{repo}/blob/{primary_prompt_sha}/{primary_rel}"
         title = "Listed in prompt log" if len(entries) == 1 else "Listed in prompt logs"
-        summary = build_linked_commit_summary(entries, other_commits, server_url, repo, commit_exists)
+        summary = build_linked_commit_summary(entries, listed_commits, server_url, repo, commit_exists)
         checks.append({
             "head_sha": c_sha,
             "name": "Prompt log",
