@@ -5924,6 +5924,19 @@ class TestGitHubCheckWorkflow(unittest.TestCase):
         bad_res = subprocess.run(["python3", str(repo_script)], cwd=self.repo_dir, env=bad_env, capture_output=True, text=True)
         self.assertNotEqual(bad_res.returncode, 0)
 
+        # Combined cap across prompt-log and linked checks
+        capped_payload = self._run_analyzer({
+            "EVENT_NAME": "workflow_dispatch",
+            "DISPATCH_RANGE": "",
+            "MAX_CHECKS": "4",
+        })
+        self.assertEqual(len(capped_payload["checks"]), 4)
+
+        # Workflow contains rate-limit pacing and retry handling
+        wf_text = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "prompt-log-check.yml").read_text(encoding="utf-8")
+        self.assertIn("isRateLimitError", wf_text)
+        self.assertIn("retry-after", wf_text)
+
 
 if __name__ == "__main__":
     unittest.main()

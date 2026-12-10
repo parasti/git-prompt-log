@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 MAX_COMMIT_CHECKS = 50
-MAX_BACKFILL_CHECKS = 500
+MAX_BACKFILL_CHECKS = 400
 META_RE = re.compile(r"<!-- (?:git-prompt-log|git-prompt-note):metadata\s*(.*?)\s*-->", re.DOTALL)
 
 
@@ -216,7 +216,11 @@ def main():
             prompt_commit_cache[rel] = out.strip() if rc == 0 and out.strip() else head_sha
         return prompt_commit_cache[rel]
 
-    max_checks = MAX_BACKFILL_CHECKS if event_name == "workflow_dispatch" else MAX_COMMIT_CHECKS
+    env_max_checks = os.environ.get("MAX_CHECKS", "").strip()
+    if env_max_checks.isdigit() and int(env_max_checks) > 0:
+        max_checks = int(env_max_checks)
+    else:
+        max_checks = MAX_BACKFILL_CHECKS if event_name == "workflow_dispatch" else MAX_COMMIT_CHECKS
     checks = []
 
     # 1. Prompt log commits ("Contains prompt log(s)")
@@ -288,7 +292,9 @@ def main():
             for rel in (preferred or candidates):
                 add_linked_commit(sha, rel, resolve_prompt_commit_sha(rel))
 
-    for c_sha, entries in list(linked_commits.items())[-max_checks:]:
+    remaining_checks = max(0, max_checks - len(checks))
+    target_linked = list(linked_commits.items())[-remaining_checks:] if remaining_checks > 0 else []
+    for c_sha, entries in target_linked:
         primary_rel, primary_prompt_sha = entries[0]
         details_url = f"{server_url}/{repo}/blob/{primary_prompt_sha}/{primary_rel}"
         title = "Listed in prompt log" if len(entries) == 1 else "Listed in prompt logs"
