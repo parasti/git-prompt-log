@@ -4359,6 +4359,56 @@ def find_previous_exports(
     }
 
 
+def _resolve_overwrite_out_path(
+    args: argparse.Namespace, repo_root: Path, prev_exports: Dict[str, Any]
+) -> Optional[Path]:
+    """Resolves the target prompt log path for --overwrite."""
+    overwrite_arg = getattr(args, "overwrite", None)
+    if isinstance(overwrite_arg, str) and overwrite_arg.strip() and overwrite_arg.strip() not in ("True", "true"):
+        out_path = Path(overwrite_arg.strip())
+        return out_path if out_path.is_absolute() else repo_root / out_path
+    if args.output:
+        out_path = Path(args.output)
+        return out_path if out_path.is_absolute() else repo_root / out_path
+    if prev_exports.get("session_files"):
+        return prev_exports["session_files"][-1]
+    if prev_exports.get("last_export_commit"):
+        last_sha = prev_exports["last_export_commit"]
+        code, out, _ = run_git(["diff-tree", "--no-commit-id", "--name-only", "-r", last_sha], repo_root=repo_root)
+        md_files = [f.strip() for f in out.strip().splitlines() if f.strip().startswith("prompts/") and f.strip().endswith(".md")]
+        if md_files:
+            return repo_root / md_files[0]
+    if len(prev_exports.get("all_prompt_files", [])) == 1:
+        return prev_exports["all_prompt_files"][0]
+    return None
+
+
+def _extract_export_file_commits_and_sessions(path: Path) -> Tuple[List[str], Set[str]]:
+    """Extracts commit hashes and session IDs from an existing prompt log file."""
+    commits: List[str] = []
+    sessions: Set[str] = set()
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return commits, sessions
+    meta_m = re.search(r"<!-- (?:git-prompt-log|git-prompt-note):metadata\s*(.*?)\s*-->", content, re.DOTALL)
+    if meta_m:
+        try:
+            data = json.loads(meta_m.group(1))
+            for c_entry in data.get("commits", []):
+                chash = c_entry.get("hash")
+                if chash and chash not in commits:
+                    commits.append(chash)
+                cnote = c_entry.get("note", "")
+                for sn in parse_notes(cnote):
+                    sessions.add(sn.session_id)
+        except Exception:
+            pass
+    for sm in re.finditer(r"-\s+\*\*Session:\*\*\s+`?([a-zA-Z0-9_-]+)`?", content):
+        sessions.add(sm.group(1))
+    return commits, sessions
+
+
 def cmd_export_log(args: argparse.Namespace) -> int:
     """
     Exports prompt notes from a commit range to a human-readable Markdown log file
@@ -4385,6 +4435,13 @@ def cmd_export_log(args: argparse.Namespace) -> int:
         branch_range=args.range or default_branch_range,
     )
 
+    overwrite_out_path: Optional[Path] = None
+    if is_overwrite and not getattr(args, "stdout", False):
+        overwrite_out_path = _resolve_overwrite_out_path(args, repo_root, prev_exports)
+        if not overwrite_out_path or not overwrite_out_path.exists():
+            sys.stderr.write("Error: No existing prompt log export found to overwrite. Specify a file path or omit --overwrite to create a new export.\n")
+            return 1
+
     if is_incremental:
         if not args.range:
             if prev_exports.get("last_export_commit"):
@@ -4407,6 +4464,50 @@ def cmd_export_log(args: argparse.Namespace) -> int:
         raw_shas = [head_sha] if code == 0 and head_sha else []
     else:
         raw_shas = [line.strip() for line in out.strip().splitlines() if line.strip()]
+
+    if is_overwrite and not args.range and overwrite_out_path and overwrite_out_path.exists():
+        prev_file_shas, prev_file_sessions = _extract_export_file_commits_and_sessions(overwrite_out_path)
+        target_sessions = set(prev_file_sessions)
+        if active_session_id:
+            target_sessions.add(active_session_id)
+
+        preserved_shas: List[str] = []
+        for h in prev_file_shas:
+            anc_code, _, _ = run_git(["merge-base", "--is-ancestor", h, "HEAD"], repo_root=repo_root)
+            if anc_code == 0 and h not in preserved_shas:
+                preserved_shas.append(h)
+
+        between_shas: List[str] = []
+        fc_code, last_file_commit, _ = run_git(["log", "-n", "1", "--format=%H", "--", str(overwrite_out_path)], repo_root=repo_root)
+        last_file_commit = last_file_commit.strip() if fc_code == 0 else ""
+        if last_file_commit:
+            anc_code, _, _ = run_git(["merge-base", "--is-ancestor", last_file_commit, "HEAD"], repo_root=repo_root)
+            if anc_code == 0:
+                b_code, b_out, _ = run_git(["rev-list", "--reverse", f"{last_file_commit}..HEAD"], repo_root=repo_root)
+                if b_code == 0 and b_out.strip():
+                    for cand in b_out.strip().splitlines():
+                        cand = cand.strip()
+                        if not cand or cand in preserved_shas or cand in raw_shas:
+                            continue
+                        raw_note = get_note_content(cand, ref=ref, repo_root=repo_root)
+                        if not raw_note:
+                            continue
+                        cand_sids = {sn.session_id for sn in parse_notes(raw_note)}
+                        if cand_sids & target_sessions:
+                            between_shas.append(cand)
+
+        combined: List[str] = []
+        for s in preserved_shas + between_shas + raw_shas:
+            if s not in combined:
+                combined.append(s)
+        if len(combined) > 1:
+            ord_code, ord_out, _ = run_git(["rev-list", "--no-walk", "--reverse"] + combined, repo_root=repo_root)
+            if ord_code == 0 and ord_out.strip():
+                raw_shas = [line.strip() for line in ord_out.strip().splitlines() if line.strip()]
+            else:
+                raw_shas = combined
+        elif combined:
+            raw_shas = combined
 
     # Filter out prompt export commits from commit listing
     commit_shas: List[Tuple[str, str]] = []
@@ -4490,32 +4591,7 @@ def cmd_export_log(args: argparse.Namespace) -> int:
         import_cmd = "git prompt-log import <file>"
         slug = args.slug or get_default_slug(repo_root)
     elif is_overwrite:
-        overwrite_arg = getattr(args, "overwrite", None)
-        if isinstance(overwrite_arg, str) and overwrite_arg.strip() and overwrite_arg.strip() not in ("True", "true"):
-            out_path = Path(overwrite_arg.strip())
-            if not out_path.is_absolute():
-                out_path = repo_root / out_path
-        elif args.output:
-            out_path = Path(args.output)
-            if not out_path.is_absolute():
-                out_path = repo_root / out_path
-        else:
-            if prev_exports.get("session_files"):
-                out_path = prev_exports["session_files"][-1]
-            elif prev_exports.get("last_export_commit"):
-                last_sha = prev_exports["last_export_commit"]
-                code, out, _ = run_git(["diff-tree", "--no-commit-id", "--name-only", "-r", last_sha], repo_root=repo_root)
-                md_files = [f.strip() for f in out.strip().splitlines() if f.strip().startswith("prompts/") and f.strip().endswith(".md")]
-                if md_files:
-                    out_path = repo_root / md_files[0]
-            elif len(prev_exports.get("all_prompt_files", [])) == 1:
-                out_path = prev_exports["all_prompt_files"][0]
-            else:
-                out_path = None
-
-        if not out_path or not out_path.exists():
-            sys.stderr.write("Error: No existing prompt log export found to overwrite. Specify a file path or omit --overwrite to create a new export.\n")
-            return 1
+        out_path = overwrite_out_path
 
         resolved_out = out_path.resolve()
         resolved_repo = repo_root.resolve()

@@ -773,6 +773,91 @@ class TestExportAndImportLog(unittest.TestCase):
         self.assertIn("First prompt for auto overwrite", updated_content)
         self.assertIn("Second prompt for auto overwrite", updated_content)
 
+    def test_export_overwrite_on_main_preserves_prior_commits(self):
+        self._commit("base.txt", "base", "chore: initial base")
+        sha1 = self._commit("main1.txt", "m1", "feat: first main commit")
+        p1 = gpn.PromptEntry("2026-09-04 02:00:00 UTC", "Main prompt 1")
+        note1 = gpn.SessionNote(
+            session_id="session-main-ovw",
+            harness="Antigravity CLI 1.5.20",
+            model="Gemini 4 Hydrogen (Medium)",
+            recorded_at="2026-09-04 02:00:05 UTC",
+            prompts=[p1],
+        )
+        gpn.write_note_content(sha1, note1.format(), repo_root=self.repo_dir)
+
+        script_path = Path(gpn.__file__).resolve()
+        res1 = subprocess.run(
+            ["python3", str(script_path), "export", "--range", f"{sha1}~1..HEAD", "--commit", "--slug", "main_work", "--session", "session-main-ovw"],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res1.returncode, 0)
+        prompts_dir = self.repo_dir / "prompts"
+        files1 = list(prompts_dir.glob("*.md"))
+        self.assertEqual(len(files1), 1)
+
+        sha2 = self._commit("main2.txt", "m2", "feat: second main commit")
+        p2 = gpn.PromptEntry("2026-09-04 02:05:00 UTC", "Main prompt 2")
+        note2 = gpn.SessionNote(
+            session_id="session-main-ovw",
+            harness="Antigravity CLI 1.5.20",
+            model="Gemini 4 Hydrogen (Medium)",
+            recorded_at="2026-09-04 02:05:05 UTC",
+            prompts=[p2, p1],
+        )
+        gpn.write_note_content(sha2, note2.format(), repo_root=self.repo_dir)
+
+        other_sha = self._commit("other.txt", "o1", "feat: unrelated session commit")
+        other_note = gpn.SessionNote(
+            session_id="session-other",
+            harness="Antigravity CLI 1.5.20",
+            model="Gemini 4 Hydrogen (Medium)",
+            recorded_at="2026-09-04 02:07:05 UTC",
+            prompts=[gpn.PromptEntry("2026-09-04 02:07:00 UTC", "Unrelated prompt")],
+        )
+        gpn.write_note_content(other_sha, other_note.format(), repo_root=self.repo_dir)
+
+        sha3 = self._commit("main3.txt", "m3", "feat: third main commit")
+        p3 = gpn.PromptEntry("2026-09-04 02:10:00 UTC", "Main prompt 3")
+        note3 = gpn.SessionNote(
+            session_id="session-main-ovw",
+            harness="Antigravity CLI 1.5.20",
+            model="Gemini 4 Hydrogen (Medium)",
+            recorded_at="2026-09-04 02:10:05 UTC",
+            prompts=[p3, p2, p1],
+        )
+        gpn.write_note_content(sha3, note3.format(), repo_root=self.repo_dir)
+
+        # Overwrite on main without --range must preserve sha1 and pick up sha2 + sha3, excluding other_sha
+        res2 = subprocess.run(
+            ["python3", str(script_path), "export", "--overwrite", "--commit", "--session", "session-main-ovw"],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res2.returncode, 0)
+        files2 = list(prompts_dir.glob("*.md"))
+        self.assertEqual(len(files2), 1)
+        updated_content = files2[0].read_text(encoding="utf-8")
+        self.assertIn(sha1[:8], updated_content)
+        self.assertIn(sha2[:8], updated_content)
+        self.assertIn(sha3[:8], updated_content)
+        self.assertNotIn(other_sha[:8], updated_content)
+
+        # Explicit --range with --overwrite still respects the explicit range
+        res3 = subprocess.run(
+            ["python3", str(script_path), "export", "--range", f"{sha3}~1..{sha3}", "--overwrite", "--commit", "--session", "session-main-ovw"],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res3.returncode, 0)
+        scoped_content = files2[0].read_text(encoding="utf-8")
+        self.assertNotIn(sha1[:8], scoped_content)
+        self.assertIn(sha3[:8], scoped_content)
+
     def test_post_commit_skips_export_commit(self):
         self._commit("base.txt", "base", "chore: initial base")
         script_path = Path(gpn.__file__).resolve()
