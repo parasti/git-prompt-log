@@ -9,11 +9,6 @@ from pathlib import Path
 
 MAX_COMMIT_CHECKS = 50
 META_RE = re.compile(r"<!-- (?:git-prompt-log|git-prompt-note):metadata\s*(.*?)\s*-->", re.DOTALL)
-EXPLAINER = (
-    "Links commits to their exported "
-    "[git-prompt-log](https://github.com/parasti/git-prompt-log) Markdown log "
-    "for review and local re-hydration (`git prompt-log import`)."
-)
 
 
 def run_git(args):
@@ -21,63 +16,55 @@ def run_git(args):
     return res.returncode, res.stdout.strip(), res.stderr.strip()
 
 
-def build_prompt_commit_summary(rels, listed_commits, prompt_files, server_url, repo, p_sha, commit_exists):
+def _format_commit_bullets(commits, server_url, repo, commit_exists):
+    lines = []
+    for c_hash, c_subj in commits:
+        subj_suffix = f" {c_subj}" if c_subj else ""
+        if c_hash and commit_exists(c_hash):
+            commit_url = f"{server_url}/{repo}/commit/{c_hash}"
+            lines.append(f"- [`{c_hash[:7]}`]({commit_url}){subj_suffix}")
+        elif c_hash:
+            lines.append(f"- `{c_hash[:7]}`{subj_suffix}")
+        elif c_subj:
+            lines.append(f"- {c_subj}")
+    return lines
+
+
+def build_prompt_commit_summary(rels, listed_commits, server_url, repo, p_sha, commit_exists):
     lines = []
     if len(rels) == 1:
         rel = rels[0]
         file_url = f"{server_url}/{repo}/blob/{p_sha}/{rel}"
-        lines.append(f"This commit contains a prompt log: **[{rel}]({file_url})**")
+        lines.append(f"**[{rel}]({file_url})**")
     else:
-        lines.append("This commit contains prompt logs:")
         for rel in rels:
             file_url = f"{server_url}/{repo}/blob/{p_sha}/{rel}"
             lines.append(f"- **[{rel}]({file_url})**")
 
     if listed_commits:
-        lines.extend(["", "### Listed Commits", ""])
-        for c_hash, c_subj in listed_commits:
-            subj_suffix = f" {c_subj}" if c_subj else ""
-            if c_hash and commit_exists(c_hash):
-                commit_url = f"{server_url}/{repo}/commit/{c_hash}"
-                lines.append(f"- [`{c_hash[:7]}`]({commit_url}){subj_suffix}")
-            elif c_hash:
-                lines.append(f"- `{c_hash[:7]}`{subj_suffix}")
-            elif c_subj:
-                lines.append(f"- {c_subj}")
+        lines.extend(["", "### Linked commits", ""])
+        lines.extend(_format_commit_bullets(listed_commits, server_url, repo, commit_exists))
 
-    lines.append("")
-    if len(rels) == 1:
-        rel = rels[0]
-        import_cmd = prompt_files.get(rel, {}).get("import_command", f"git prompt-log import {rel}")
-        lines.append(f"Re-hydrate locally: `{import_cmd}`")
-    else:
-        lines.append("Re-hydrate locally:")
-        for rel in rels:
-            import_cmd = prompt_files.get(rel, {}).get("import_command", f"git prompt-log import {rel}")
-            lines.append(f"- `{import_cmd}`")
-
-    lines.extend(["", EXPLAINER])
     return "\n".join(lines)
 
 
-def build_linked_commit_summary(entries, prompt_files, server_url, repo):
+def build_linked_commit_summary(entries, other_commits, server_url, repo, commit_exists):
     lines = []
     if len(entries) == 1:
         rel, p_sha = entries[0]
         file_url = f"{server_url}/{repo}/blob/{p_sha}/{rel}"
         commit_url = f"{server_url}/{repo}/commit/{p_sha}"
-        import_cmd = prompt_files.get(rel, {}).get("import_command", f"git prompt-log import {rel}")
-        lines.append(f"This commit is listed in **[{rel}]({file_url})** on commit [`{p_sha[:7]}`]({commit_url}).")
-        lines.extend(["", f"Re-hydrate locally: `{import_cmd}`"])
+        lines.append(f"**[{rel}]({file_url})** in commit [`{p_sha[:7]}`]({commit_url})")
     else:
-        lines.append("This commit is listed in the following prompt logs:")
         for rel, p_sha in entries:
             file_url = f"{server_url}/{repo}/blob/{p_sha}/{rel}"
             commit_url = f"{server_url}/{repo}/commit/{p_sha}"
-            import_cmd = prompt_files.get(rel, {}).get("import_command", f"git prompt-log import {rel}")
-            lines.append(f"- **[{rel}]({file_url})** on commit [`{p_sha[:7]}`]({commit_url}) (`{import_cmd}`)")
+            lines.append(f"- **[{rel}]({file_url})** in commit [`{p_sha[:7]}`]({commit_url})")
 
-    lines.extend(["", EXPLAINER])
+    if other_commits:
+        lines.extend(["", "### Other commits", ""])
+        lines.extend(_format_commit_bullets(other_commits, server_url, repo, commit_exists))
+
     return "\n".join(lines)
 
 
@@ -146,6 +133,7 @@ def main():
         return commit_exists_cache[sha]
 
     commits_in_scope = []
+    scope_subjects = {}
     prompt_commit_files = {}
     touched_prompt_commit = {}
     touched_prompt_files_in_scope = set()
@@ -162,9 +150,11 @@ def main():
             for rel in touched:
                 touched_prompt_commit[rel] = sha
             touched_prompt_files_in_scope.update(touched)
+        subj_clean = subj.strip()
+        scope_subjects[sha] = subj_clean
         commits_in_scope.append({
             "sha": sha,
-            "subject": subj.strip(),
+            "subject": subj_clean,
         })
 
     prompt_commit_cache = {}
@@ -179,7 +169,7 @@ def main():
 
     checks = []
 
-    # 1. Prompt log commits ("contains prompt log")
+    # 1. Prompt log commits ("Contains prompt log(s)")
     for p_sha in shas:
         rels = prompt_commit_files.get(p_sha)
         if not rels:
@@ -196,28 +186,22 @@ def main():
                 seen_keys.add(key)
                 listed_commits.append((c_hash, c_subj))
 
-        n = len(listed_commits)
-        if n == 1:
-            title = "1 commit listed"
-        elif n > 1:
-            title = f"{n} commits listed"
-        else:
-            title = "prompt log"
+        title = "Contains prompt log" if len(rels) == 1 else "Contains prompt logs"
 
         details_url = f"{server_url}/{repo}/blob/{p_sha}/{rels[0]}"
         summary = build_prompt_commit_summary(
-            rels, listed_commits, prompt_files, server_url, repo, p_sha, commit_exists
+            rels, listed_commits, server_url, repo, p_sha, commit_exists
         )
         checks.append({
             "head_sha": p_sha,
-            "name": "contains prompt log",
+            "name": "Prompt log",
             "conclusion": "success",
             "title": title,
             "summary": summary,
             "details_url": details_url,
         })
 
-    # 2. Prompt-linked commits ("listed in a prompt log")
+    # 2. Prompt-linked commits ("Listed in prompt log(s)")
     linked_commits = {}
 
     def add_linked_commit(target_sha, rel, p_sha):
@@ -250,14 +234,39 @@ def main():
                 add_linked_commit(sha, rel, resolve_prompt_commit_sha(rel))
 
     for c_sha, entries in list(linked_commits.items())[-MAX_COMMIT_CHECKS:]:
+        current_subject = scope_subjects.get(c_sha, "")
+        other_commits = []
+        seen_keys = set()
+        for rel, _ in entries:
+            commits = prompt_files[rel].get("commits", [])
+            matched_by_hash = any(c.get("hash", "").strip() == c_sha for c in commits)
+            for c in commits:
+                c_hash = c.get("hash", "").strip()
+                c_subj = c.get("subject", "").strip()
+                if c_hash == c_sha:
+                    continue
+                if (
+                    not matched_by_hash
+                    and current_subject
+                    and c_subj == current_subject
+                    and (not c_hash or not commit_exists(c_hash))
+                ):
+                    continue
+                key = c_hash if c_hash else ("", c_subj)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                other_commits.append((c_hash, c_subj))
+
         primary_rel, primary_prompt_sha = entries[0]
         details_url = f"{server_url}/{repo}/blob/{primary_prompt_sha}/{primary_rel}"
-        summary = build_linked_commit_summary(entries, prompt_files, server_url, repo)
+        title = "Listed in prompt log" if len(entries) == 1 else "Listed in prompt logs"
+        summary = build_linked_commit_summary(entries, other_commits, server_url, repo, commit_exists)
         checks.append({
             "head_sha": c_sha,
-            "name": "listed in a prompt log",
+            "name": "Prompt log",
             "conclusion": "success",
-            "title": "linked",
+            "title": title,
             "summary": summary,
             "details_url": details_url,
         })
